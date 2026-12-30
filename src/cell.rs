@@ -1,0 +1,392 @@
+//! quilt-cell/v1 envelope, schema sniffing, address derivation, wire-edge
+//! projection. Field placement follows `quilt-integration-design.md` §1.3,
+//! §2.2, §3.3, §3.4; the envelope's own schema tag is `quilt-cell/v1`.
+
+use crate::json::{f64_token, Value};
+use crate::sha256::sha256_hex;
+
+/// Max payload bytes embedded in a tape record (design §2.2: larger payloads
+/// ride as `payload_ref` artifacts).
+pub const EMBED_MAX: usize = 64 * 1024;
+
+/// Current unix time as (f64 seconds, shortest token) — tape convention.
+pub fn now_ts() -> (f64, String) {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    // microsecond precision, like time.time() feeds
+    let micros = d.as_micros() as f64 / 1e6;
+    let token = f64_token(micros);
+    (token.parse().unwrap_or(0.0), token)
+}
+
+pub fn now_ts_token() -> String {
+    now_ts().1
+}
+
+/// Sanitize a free-text label into an address-safe slug: [a-z0-9._-], '-' for
+/// anything else, collapsed repeats, trimmed, max 64 chars.
+pub fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_uppercase() {
+            out.push(c.to_ascii_lowercase());
+        } else if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_' {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push_str("x");
+    }
+    out.chars().take(64).collect()
+}
+
+/// First 12 hex chars of a lowercase-hex sha256 string (content anchor, §1.3).
+pub fn sha12(s: &str) -> String {
+    s.chars().take(12).collect()
+}
+
+pub fn hostname() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .map(|s| slug(s.trim()))
+        .unwrap_or_else(|_| "box".to_string())
+}
+
+/// A sniffed /v1 payload: schema tag, cell kind, derived address, trace.
+#[derive(Debug, Clone)]
+pub struct Sniffed {
+    pub payload_schema: String,
+    pub kind: String,
+    pub address: String,
+    pub trace: Vec<String>,
+}
+
+/// Sniff a parsed JSON payload for its fleet schema and derive the cell address
+/// per design §3.4. `raw_sha256` is the sha256 of the ORIGINAL input bytes
+/// (0.1.0 payload_sha256 definition — see README "Canonicalization").
+/// Err on unknown schema: never guess an address silently.
+pub fn sniff(v: &Value, machine: &str, raw_sha256: &str) -> Result<Sniffed, String> {
+    let tag = v.get("schema").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let anchor = sha12(raw_sha256);
+    let (payload_schema, kind, address, trace) = match tag.as_str() {
+        "box-state/v1" => {
+            // energy section present? box-state json snapshots have none (lib.rs:140-170).
+            let has_energy = v.get("energy").is_some() || v.get("joules").is_some();
+            if has_energy {
+                let ts = v.get("unix_ts").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                (tag.clone(), "energy-run".into(), format!("box.{}.energy.{}", machine, ts as u64), vec![])
+            } else {
+                (tag.clone(), "measurement".into(), format!("box.{}.state", machine), vec![])
+            }
+        }
+        "weight-diff/v1" => {
+            // Digests: none at file level in the report; §3.4 falls back to
+            // basename slugs of "a"/"b".
+            let sa = slug_basename(v.get("a").and_then(|s| s.as_str()).unwrap_or("a"));
+            let sb = slug_basename(v.get("b").and_then(|s| s.as_str()).unwrap_or("b"));
+            (
+                tag.clone(),
+                "diff".into(),
+                format!("gguf.diff.{}.{}", sa, sb),
+                vec![format!("gguf.{}.inspect", sa), format!("gguf.{}.inspect", sb)],
+            )
+        }
+        "gguf-inspect/v1" => {
+            let h = v
+                .get("header_sha256")
+                .or_else(|| v.get("whole_file_sha256"))
+                .and_then(|s| s.as_str())
+                .map(sha12)
+                .unwrap_or_else(|| anchor.clone());
+            (tag.clone(), "inspect".into(), format!("gguf.{}.inspect", h), vec![])
+        }
+        "nvfp4-codec/v1" => {
+            let name = v.get("tensor").and_then(|t| t.get("name")).and_then(|s| s.as_str()).map(slug_basename).unwrap_or_else(|| anchor.clone());
+            let op = v.get("op").and_then(|s| s.as_str()).map(slug_basename).unwrap_or_else(|| "op".into());
+            (tag.clone(), "codec-cert".into(), format!("codec.nvfp4.{}.{}", name, op), vec![])
+        }
+        "uma-guard/v1" => {
+            let ts = v.get("unix_ts").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            (tag.clone(), "measurement".into(), format!("box.{}.guard.{}", machine, ts as u64), vec![])
+        }
+        "fleet-evidence/v1" => {
+            let rep = v.get("report").and_then(|s| s.as_str()).map(slug_basename).unwrap_or_else(|| "report".into());
+            (tag.clone(), "certificate".into(), format!("evidence.{}.{}", rep, anchor), vec![])
+        }
+        "fleet-cert/v1" => {
+            let h = v.get("header_sha256").or_else(|| v.get("file_sha256")).and_then(|s| s.as_str()).map(sha12).unwrap_or_else(|| anchor.clone());
+            (tag.clone(), "certificate".into(), format!("cert.{}.issue", h), vec![format!("gguf.{}.inspect", h)])
+        }
+        "" => {
+            // untagged: journal line vs csfl report (design §3.4)
+            if v.get("sha256_before").is_some() && v.get("backup_path").is_some() {
+                let b = sha12(v.get("sha256_before").and_then(|s| s.as_str()).unwrap_or(""));
+                let seq = v.get("seq").and_then(|s| s.as_u64()).map(|x| x.to_string()).unwrap_or_else(|| anchor.clone());
+                ("gguf-journal/v1".into(), "patch".into(), format!("gguf.patch.{}.{}", b, seq), vec![format!("gguf.{}.inspect", b)])
+            } else if v.get("airtime_us").is_some() || v.get("airtime").is_some() || v.get("converged").is_some() {
+                let prof = v.get("profile").or_else(|| v.get("link")).and_then(|s| s.as_str()).map(slug_basename).unwrap_or_else(|| anchor.clone());
+                if v.get("scenario").is_some() {
+                    let sc = slug_basename(v.get("scenario").and_then(|s| s.as_str()).unwrap_or("sim"));
+                    let seed = v.get("seed").and_then(|s| s.as_u64()).map(|x| x.to_string()).unwrap_or_else(|| "0".into());
+                    ("csfl-link/v1".into(), "sync-link".into(), format!("sync.sim.{}.{}", sc, seed), vec![])
+                } else {
+                    ("csfl-link/v1".into(), "sync-link".into(), format!("sync.link.{}", prof), vec![])
+                }
+            } else {
+                return Err(format!("unknown schema: no \"schema\" key, not a journal line, no csfl smells; top-level keys: {}", top_keys(v)));
+            }
+        }
+        other => return Err(format!("unknown schema {:?}; top-level keys: {}", other, top_keys(v))),
+    };
+    Ok(Sniffed { payload_schema, kind, address, trace })
+}
+
+/// Sniff TEXT input (fleet-cert CERT/RESULT lines, box-state energy roll-ups).
+/// Returns Err if the text is not recognized fleet output.
+pub fn sniff_text(text: &str, machine: &str, raw_sha256: &str) -> Result<(String, Sniffed), String> {
+    let cert: Vec<&str> = text.lines().filter(|l| l.starts_with("CERT ")).collect();
+    let energy: Vec<&str> = text.lines().filter(|l| l.starts_with("RESULT ")).collect();
+    let anchor = sha12(raw_sha256);
+    if !cert.is_empty() {
+        Ok(("fleet-cert/lines".into(), Sniffed {
+            payload_schema: "fleet-cert/lines".into(),
+            kind: "certificate".into(),
+            address: format!("cert.{}.lines.{}", machine, anchor),
+            trace: vec![],
+        }))
+    } else if energy.iter().any(|l| l.contains("cmd=")) {
+        Ok(("box-state/energy-lines".into(), Sniffed {
+            payload_schema: "box-state/energy-lines".into(),
+            kind: "energy-run".into(),
+            address: format!("box.{}.energy.{}", machine, anchor),
+            trace: vec![],
+        }))
+    } else {
+        Err("input is not JSON and has no CERT/RESULT fleet lines".into())
+    }
+}
+
+fn slug_basename(p: &str) -> String {
+    let base = p.rsplit(['/', '\\']).next().unwrap_or(p);
+    let stem = base.strip_suffix(".gguf").or_else(|| base.strip_suffix(".json")).unwrap_or(base);
+    slug(stem)
+}
+
+fn top_keys(v: &Value) -> String {
+    match v {
+        Value::Obj(m) => m.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(","),
+        _ => "(not an object)".into(),
+    }
+}
+
+pub fn valid_address(a: &str) -> bool {
+    !a.is_empty()
+        && a.len() <= 200
+        && a.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Build the quilt-cell/v1 envelope (design §3.3). `schema` is the first key.
+/// Field order here is the pretty-print order; tape records are canonical
+/// (sorted) regardless.
+#[allow(clippy::too_many_arguments)]
+pub fn envelope(
+    cell: &str,
+    kind: &str,
+    payload_schema: &str,
+    payload_sha256: &str,
+    payload: &Value,
+    exit: u64,
+    command: &[String],
+    box_label: &str,
+    machine: &str,
+    ts_token: &str,
+    trace: &[String],
+    origin: &str,
+) -> Value {
+    let cmd: Vec<Value> = command.iter().map(|c| Value::Str(c.clone())).collect();
+    let tracev: Vec<Value> = trace.iter().map(|t| Value::Str(t.clone())).collect();
+    Value::obj(vec![
+        ("schema", Value::Str("quilt-cell/v1".into())),
+        ("cell", Value::Str(cell.into())),
+        ("kind", Value::Str(kind.into())),
+        ("payload_schema", Value::Str(payload_schema.into())),
+        ("payload_sha256", Value::Str(payload_sha256.into())),
+        ("payload", payload.clone()),
+        ("exit", Value::num_u(exit)),
+        ("command", Value::Arr(cmd)),
+        ("box", Value::Str(box_label.into())),
+        ("machine", Value::Str(machine.into())),
+        ("ts", Value::Num(ts_token.into())),
+        ("provenance", Value::obj(vec![
+            ("origin", Value::Str(origin.into())),
+            ("caller", Value::Str(format!("fleet-cell@{}", env!("CARGO_PKG_VERSION")))),
+            ("trace", Value::Arr(tracev)),
+        ])),
+        ("tape", Value::Null),
+        ("capability", Value::Null),
+    ])
+}
+
+/// The `measurement` object for fleet-cell tape records (design §2.2 exact
+/// field set). `payload_ref` replaces `payload` when the payload is oversized
+/// or an artifact was requested.
+pub fn measurement(cell: &Value, payload_in_tape: (&str, &Value)) -> Value {
+    let mut pairs: Vec<(String, Value)> = Vec::new();
+    push_str(&mut pairs, "kind", "fleet-cell");
+    for k in ["cell", "payload_schema", "payload_sha256"] {
+        pairs.push((k.into(), cell.get(k).cloned().unwrap_or(Value::Null)));
+    }
+    pairs.push((payload_in_tape.0.into(), payload_in_tape.1.clone()));
+    for k in ["exit", "command", "box", "machine"] {
+        pairs.push((k.into(), cell.get(k).cloned().unwrap_or(Value::Null)));
+    }
+    Value::Obj(pairs)
+}
+
+fn push_str(pairs: &mut Vec<(String, Value)>, k: &str, v: &str) {
+    pairs.push((k.into(), Value::Str(v.into())));
+}
+
+/// Wire edge v1 projection (compat contract §1, frozen field set; `seq` is the
+/// only allowed extension). Scalar pick per §3.3: obvious scalars only, else
+/// the whole payload with delta null ("never fake a number").
+pub fn edge(cell: &Value, seq: Option<u64>) -> Value {
+    let payload = cell.get("payload").cloned().unwrap_or(Value::Null);
+    let provenance = sha256_hex(Value::Arr(vec![payload.clone()]).canonical().as_bytes());
+    let ts_s = cell.get("ts").and_then(|t| t.as_f64()).unwrap_or(0.0);
+    let scalar = obvious_scalar(&payload);
+    let (after, delta) = match &scalar {
+        Some(s) => (s.clone(), Value::Null),
+        None => (payload.clone(), Value::Null),
+    };
+    let mut pairs = vec![
+        ("v".to_string(), Value::num_u(1)),
+        ("cell".to_string(), cell.get("cell").cloned().unwrap_or(Value::Null)),
+        ("ts".to_string(), Value::num_f(ts_s * 1000.0)),
+        ("before".to_string(), Value::Null),
+        ("after".to_string(), after),
+        ("delta".to_string(), delta),
+        ("imbalance".to_string(), Value::Null),
+        ("provenance".to_string(), Value::Str(provenance)),
+        ("chain".to_string(), Value::Str(crate::tape::GENESIS.into())),
+    ];
+    if let Some(s) = seq {
+        pairs.push(("seq".to_string(), Value::num_u(s)));
+    }
+    Value::Obj(pairs)
+}
+
+fn obvious_scalar(payload: &Value) -> Option<Value> {
+    for k in ["joules", "max_abs"] {
+        if let Some(v) = payload.get(k) {
+            if matches!(v, Value::Num(_)) {
+                return Some(v.clone());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(json: &str) -> Value {
+        Value::parse(json).unwrap()
+    }
+
+    #[test]
+    fn slug_cleaning() {
+        assert_eq!(slug("LFM2-350M-Q4_K_M.gguf"), "lfm2-350m-q4_k_m.gguf");
+        assert_eq!(slug_basename("/home/x/Qwen3-0.6B-GGUF/qwen3-0.6b-bf16.gguf"), "qwen3-0.6b-bf16");
+        assert_eq!(slug("a b/../c"), "a-b-..-c");
+        assert!(valid_address(&slug("WEIRD name!@#")));
+    }
+
+    #[test]
+    fn derive_box_state() {
+        let s = sniff(&v(r#"{"schema":"box-state/v1","unix_ts":1798673477.274}"#), "thor", &sha256_hex(b"x")).unwrap();
+        assert_eq!((s.kind.as_str(), s.address.as_str()), ("measurement", "box.thor.state"));
+    }
+
+    #[test]
+    fn derive_weight_diff() {
+        let s = sniff(&v(r#"{"schema":"weight-diff/v1","a":"/m/LFM2-350M-Q4_K_M.gguf","b":"/m/lfm2-bf16.gguf"}"#), "thor", &sha256_hex(b"x")).unwrap();
+        assert_eq!(s.kind, "diff");
+        assert_eq!(s.address, "gguf.diff.lfm2-350m-q4_k_m.lfm2-bf16");
+        assert_eq!(s.trace.len(), 2);
+    }
+
+    #[test]
+    fn derive_inspect_codec_journal_csfl() {
+        let s = sniff(&v(r#"{"schema":"gguf-inspect/v1","header_sha256":"5deb0b1c9a44aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#), "thor", "0").unwrap();
+        assert_eq!(s.address, "gguf.5deb0b1c9a44.inspect");
+        let s = sniff(&v(r#"{"schema":"nvfp4-codec/v1","tensor":{"name":"q_proj_L0"},"op":"kat"}"#), "thor", "0").unwrap();
+        assert_eq!((s.kind.as_str(), s.address.as_str()), ("codec-cert", "codec.nvfp4.q_proj_l0.kat"));
+        let s = sniff(&v(r#"{"ts":1.0,"sha256_before":"abcdef0123456789","backup_path":"m.gguf.undo","target":"file"}"#), "thor", "0").unwrap();
+        assert_eq!((s.kind.as_str(), s.payload_schema.as_str(), s.address.as_str()), ("patch", "gguf-journal/v1", "gguf.patch.abcdef012345.0"));
+        let s = sniff(&v(r#"{"airtime_us":123.5,"profile":"lora-eu868-dr3"}"#), "thor", "0").unwrap();
+        assert_eq!((s.kind.as_str(), s.address.as_str()), ("sync-link", "sync.link.lora-eu868-dr3"));
+    }
+
+    #[test]
+    fn unknown_schema_is_error_not_guess() {
+        let e = sniff(&v(r#"{"whatever":1}"#), "thor", "0").unwrap_err();
+        assert!(e.contains("unknown schema"), "{}", e);
+    }
+
+    #[test]
+    fn uma_guard_evidence_cert() {
+        let s = sniff(&v(r#"{"schema":"uma-guard/v1","unix_ts":1798673477.274}"#), "thor", "0").unwrap();
+        assert_eq!(s.address, "box.thor.guard.1798673477");
+        let s = sniff(&v(r#"{"schema":"fleet-evidence/v1","report":"evalue"}"#), "thor", "aabbccddeeff0011").unwrap();
+        assert_eq!((s.kind.as_str(), s.address.as_str()), ("certificate", "evidence.evalue.aabbccddeeff"));
+        let s = sniff(&v(r#"{"schema":"fleet-cert/v1","header_sha256":"36f24e35a1b2eeee"}"#), "thor", "0").unwrap();
+        assert_eq!(s.address, "cert.36f24e35a1b2.issue");
+    }
+
+    #[test]
+    fn text_sniffs() {
+        let (_, s) = sniff_text("CERT tensor=x kind=q4 blocks=2 sha256=ab\nRESULT ok\n", "thor", "ffeeddccbbaa0011").unwrap();
+        assert_eq!((s.kind.as_str(), s.payload_schema.as_str()), ("certificate", "fleet-cert/lines"));
+        let (_, s) = sniff_text("RESULT cmd=[\"/bin/true\"] exit=Some(0) wall_s=0.003\n", "thor", "ffeeddccbbaa0011").unwrap();
+        assert_eq!(s.kind, "energy-run");
+        assert!(sniff_text("hello world", "thor", "0").is_err());
+    }
+
+    #[test]
+    fn edge_shape_frozen_fields() {
+        let cell = envelope(
+            "gguf.diff.a.b", "diff", "weight-diff/v1", &sha256_hex(b"x"),
+            &v(r#"{"schema":"weight-diff/v1","summary":{"tensors_total":148}}"#),
+            0, &["weight-diff".into()], "load=1.0", "thor", "1798673477.274", &[], "push",
+        );
+        let e = edge(&cell, Some(3));
+        let keys: Vec<&str> = match &e {
+            Value::Obj(m) => m.iter().map(|(k, _)| k.as_str()).collect(),
+            _ => unreachable!(),
+        };
+        for k in ["v", "cell", "ts", "before", "after", "delta", "imbalance", "provenance", "chain", "seq"] {
+            assert!(keys.contains(&k), "missing {}", k);
+        }
+        assert_eq!(e.get("v").unwrap().as_u64(), Some(1));
+        // provenance = sha256(canonical([payload])) over the payload — recompute independently
+        let want = sha256_hex(Value::Arr(vec![cell.get("payload").unwrap().clone()]).canonical().as_bytes());
+        assert_eq!(e.get("provenance").unwrap().as_str().unwrap().len(), 64);
+        assert_eq!(e.get("provenance").unwrap().as_str().unwrap(), &want);
+    }
+
+    #[test]
+    fn envelope_schema_first() {
+        let cell = envelope("box.thor.state", "measurement", "box-state/v1", "ab", &Value::Null, 0, &[], "b", "thor", "1.0", &[], "push");
+        let c = cell.canonical();
+        assert!(c.starts_with("{\"box\":"), "{}", &c[..20.min(c.len())]); // canonical sorts; pretty keeps order
+        let p = cell.pretty();
+        assert!(p.starts_with("{\n  \"schema\": \"quilt-cell/v1\""), "{}", &p[..40.min(p.len())]);
+    }
+}

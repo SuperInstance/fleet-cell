@@ -1,0 +1,19 @@
+[package]
+name = "fleet-cell"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+license = "MIT OR Apache-2.0"
+description = "Zero-dep adapter turning fleet /v1 JSON outputs (box-state, weight-diff, gguf-inspect, nvfp4-codec, uma-guard, fleet-evidence, fleet-cert) into quilt-cell/v1 cell records with hash-chained witness-tape appends and a tape verifier"
+repository = "https://github.com/SuperInstance/fleet-cell"
+documentation = "https://docs.rs/fleet-cell"
+readme = "README.md"
+keywords = ["fleet", "quilt", "witness", "tape", "hash-chain"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "fleet-cell"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2

@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.2.0 — 2026-12-30
+
+Grid-PoC 2026-12-30 friction fixes (POC-REPORT.md §5 items F3/F6/F7 + the
+untested payload_ref path). Strictly additive: the frozen tape chain fields,
+the `kind:"fleet-cell"` discriminator, and every 0.1 public API signature are
+unchanged, so 0.1-era readers keep working and old tapes keep verifying.
+Note: Cargo caret semantics mean expert-forge's `fleet-cell = "0.1"` pin does
+NOT auto-upgrade to 0.2 (`^0.1` = `<0.2.0`) — but adoption needs no source
+changes: all `tape::append_record` / `sniff_override` / `envelope` /`measurement`
+signatures are untouched, and expert-forge builds and passes its full suite
+with only the manifest requirement bumped to "0.2" (verified 2026-12-30).
+
+- **Persisted cell kind (friction #3/F3)**: fleet tape measurements now carry
+  `cell_kind` inside `measurement` (the §1.2 taxonomy value taken from the
+  envelope's `kind` — measurement/diff/inspect/energy-run/…), next to the
+  unchanged `kind:"fleet-cell"` discriminator. Consumers no longer re-derive:
+  `cell::persisted_cell_kind()` reads it; `cell::kind_from_schema()` is the
+  registry fallback mapping so pre-0.2 tapes (incl. the grid PoC tape) read
+  back with kind=None → derived. Placement decision: the chain format is
+  frozen (verify_tape.py checks exactly the five top-level fields), so the
+  field lives inside `measurement` per design §2.1/§2.2 — never a chain field.
+- **`--cell` is the canonical address flag (friction #7)**: matches design
+  §3.2 and the existing `edge --cell` subcommand. The 0.1 `--address` spelling
+  stays accepted as a hidden alias (not advertised in --help); README documents
+  both.
+- **Exact argv round-trip (friction #6/F6)**: new `ingest --command-argv` takes
+  a JSON array of argv strings (elements with spaces/quotes survive verbatim;
+  malformed input is exit 2, never a silent split) and the record persists a
+  canonical `command_argv` array in the envelope and the tape measurement.
+  Legacy `command` keeps its 0.1 meaning (space-split of `--command`); when
+  only `--command` was given, `command_argv` mirrors that array, and library
+  callers whose envelope already carries an exact array (expert-forge) get
+  `command_argv` from it automatically.
+- **payload_ref path tested (PoC §6 gap)**: > EMBED_MAX (64 KiB) payloads are
+  written under `<tape dir>/artifacts/` with the record carrying the relative
+  `payload_ref`; new tests prove ref resolution, artifact-bytes-equals-
+  payload_sha256, inline-under-threshold, and chain verification by both the
+  Rust twin and verify_tape.py. Behavior was implemented in 0.1.x; 0.2.0 makes
+  it a tested guarantee.
+- **Cross-compat tests**: append-new-kind-records → verify_tape.py YES; the
+  real grid PoC tape (63 recs, head 2246086b…ff69a) verifies byte-identically
+  before/after, with all 63 kinds deriving (60 measurement / 1 diff / 1
+  inspect / 1 energy-run).
+- **0.3 candidates (deliberately NOT built in 0.2.0)**:
+  - *Signed-head manifests*: the crate has no ed25519/manifest API (the PoC's
+    "signed heads untested" gap is actually "unsigned in the crate" —
+    verify_tape.py's `--manifest` path has no Rust counterpart). Implementing
+    a verification-only manifest reader (parse manifest, compare head hash,
+    delegate signature check to `verify_signature.py`/openssl until a zero-dep
+    ed25519 lands) is the 0.3 candidate; building crypto from scratch now was
+    out of scope for a friction release.
+  - `log --cell ADDR` / `link --require-signed` / `template` activation modes
+    (design §3.2/§4, PoC §6 gap list) remain open.
+
 ## 0.1.1 — 2026-12-30
 
 Cert-lane 2026-12-30 friction fixes (EXPERIENCE.md items 1 and 4). No tape

@@ -286,12 +286,20 @@ pub fn envelope(
     ])
 }
 
-/// The `measurement` object for fleet-cell tape records (design §2.2 exact
-/// field set). `payload_ref` replaces `payload` when the payload is oversized
-/// or an artifact was requested.
+/// The `measurement` object for fleet-cell tape records (design §2.2 field
+/// set). `payload_ref` replaces `payload` when the payload is oversized or an
+/// artifact was requested. 0.2.0 additions (grid-PoC friction #3/#6, both
+/// strictly inside `measurement` — the five chain fields are untouched):
+/// `cell_kind` carries the §1.2 cell kind persisted (was envelope-only, so
+/// consumers had to re-derive it), and `command_argv` carries the exact argv
+/// array (falls back to the legacy `command` array when no precise argv is
+/// known, so every fleet record has the canonical field).
 pub fn measurement(cell: &Value, payload_in_tape: (&str, &Value)) -> Value {
     let mut pairs: Vec<(String, Value)> = Vec::new();
     push_str(&mut pairs, "kind", "fleet-cell");
+    if let Some(k) = cell.get("kind").and_then(|v| v.as_str()) {
+        push_str(&mut pairs, "cell_kind", k);
+    }
     for k in ["cell", "payload_schema", "payload_sha256"] {
         pairs.push((k.into(), cell.get(k).cloned().unwrap_or(Value::Null)));
     }
@@ -299,7 +307,52 @@ pub fn measurement(cell: &Value, payload_in_tape: (&str, &Value)) -> Value {
     for k in ["exit", "command", "box", "machine"] {
         pairs.push((k.into(), cell.get(k).cloned().unwrap_or(Value::Null)));
     }
+    let argv = cell
+        .get("command_argv")
+        .cloned()
+        .or_else(|| cell.get("command").cloned())
+        .unwrap_or(Value::Null);
+    pairs.push(("command_argv".to_string(), argv));
     Value::Obj(pairs)
+}
+
+/// 0.2.0: the §1.2 cell kind as persisted in a fleet-cell tape measurement
+/// (`cell_kind`). None for pre-0.2 records (and for non-fleet measurements) —
+/// derive those with `kind_from_schema` on the record's `payload_schema`.
+pub fn persisted_cell_kind(m: &Value) -> Option<String> {
+    m.get("cell_kind").and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+
+/// Fallback §1.2 kind mapping from a payload_schema tag — mirrors the
+/// sniffer's taxonomy (design §1.2/§3.4) so pre-0.2 tapes read back without
+/// every consumer keeping its own table (grid-PoC friction #3). None for
+/// schemas the registry does not know.
+pub fn kind_from_schema(payload_schema: &str) -> Option<&'static str> {
+    Some(match payload_schema {
+        "box-state/v1" | "uma-guard/v1" => "measurement",
+        "weight-diff/v1" => "diff",
+        "gguf-inspect/v1" => "inspect",
+        "nvfp4-codec/v1" => "codec-cert",
+        "fleet-evidence/v1" | "fleet-cert/v1" | "fleet-cert/lines" => "certificate",
+        "gguf-journal/v1" => "patch",
+        "csfl-link/v1" => "sync-link",
+        "box-state/energy-lines" => "energy-run",
+        _ => return None,
+    })
+}
+
+/// Replace (or append) a top-level key in an object, preserving the order of
+/// the existing keys (envelope field order is the pretty-print order).
+pub fn set_field(env: &Value, key: &str, v: Value) -> Value {
+    let mut out = env.clone();
+    if let Value::Obj(m) = &mut out {
+        if let Some(slot) = m.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = v;
+        } else {
+            m.push((key.to_string(), v));
+        }
+    }
+    out
 }
 
 fn push_str(pairs: &mut Vec<(String, Value)>, k: &str, v: &str) {
@@ -426,6 +479,61 @@ mod tests {
         assert_eq!((s.kind.as_str(), s.address.as_str()), ("manifest", "artifact.aabbccddeeff"));
         // strict default: without an explicit tag the sniffer still refuses
         assert!(sniff(&v(r#"{"payload":"x","payloadType":"y","signatures":[]}"#), "thor", "0").is_err());
+    }
+
+    #[test]
+    fn measurement_persists_cell_kind_and_command_argv() {
+        // Friction #3/#6: cell kind and exact argv must ride the tape record.
+        let env = envelope(
+            "gguf.diff.a.b", "diff", "weight-diff/v1", "ab",
+            &v(r#"{"schema":"weight-diff/v1"}"#), 0,
+            &["weight-diff".into(), "--json".into()], "load=1", "thor", "1.0", &[], "push",
+        );
+        let env = set_field(&env, "command_argv", Value::Arr(vec![
+            Value::Str("weight-diff".into()),
+            Value::Str("--json".into()),
+            Value::Str("two files with spaces.gguf".into()),
+        ]));
+        let m = measurement(&env, ("payload", &v("{}")));
+        assert_eq!(m.get("kind").and_then(|x| x.as_str()), Some("fleet-cell")); // discriminator unchanged
+        assert_eq!(m.get("cell_kind").and_then(|x| x.as_str()), Some("diff"));
+        assert_eq!(persisted_cell_kind(&m).as_deref(), Some("diff"));
+        let argv = m.get("command_argv").unwrap();
+        assert_eq!(
+            argv,
+            &Value::Arr(vec![
+                Value::Str("weight-diff".into()),
+                Value::Str("--json".into()),
+                Value::Str("two files with spaces.gguf".into()),
+            ])
+        );
+        // legacy fields keep their 0.1 semantics (space-split command array)
+        assert!(matches!(m.get("command"), Some(Value::Arr(_))));
+    }
+
+    #[test]
+    fn measurement_falls_back_to_command_array() {
+        // No command_argv on the envelope (0.1-era caller, e.g. expert-forge):
+        // command_argv mirrors the exact array the envelope already carries.
+        let env = envelope(
+            "artifact.abc", "artifact", "expert-forge/v1", "ab", &v("{}"), 0,
+            &["expert-forge".into(), "scan".into(), "--json".into()], "b", "thor", "1.0", &[], "ef",
+        );
+        let m = measurement(&env, ("payload", &v("{}")));
+        assert_eq!(m.get("cell_kind").and_then(|x| x.as_str()), Some("artifact"));
+        assert_eq!(m.get("command_argv"), m.get("command"));
+    }
+
+    #[test]
+    fn pre_0_2_records_derive_kind_from_schema() {
+        // The grid PoC tape: measurements carry kind=fleet-cell only.
+        let m = v(r#"{"kind":"fleet-cell","payload_schema":"weight-diff/v1"}"#);
+        assert_eq!(persisted_cell_kind(&m), None);
+        assert_eq!(kind_from_schema("weight-diff/v1"), Some("diff"));
+        assert_eq!(kind_from_schema("box-state/v1"), Some("measurement"));
+        assert_eq!(kind_from_schema("box-state/energy-lines"), Some("energy-run"));
+        assert_eq!(kind_from_schema("gguf-inspect/v1"), Some("inspect"));
+        assert_eq!(kind_from_schema("bogus/v9"), None);
     }
 
     #[test]

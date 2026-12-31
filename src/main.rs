@@ -15,11 +15,18 @@ use fleet_cell::tape;
 const USAGE: &str = r#"fleet-cell — quilt cell adapter for fleet /v1 outputs (quilt-cell/v1)
 
 USAGE:
-    fleet-cell ingest [--schema S] [--address A] [--tape PATH] [--exit N]
-                      [--command 'ARGV ...'] [--machine M] [--box LABEL|--no-box]
+    fleet-cell ingest [--schema S] [--cell A] [--tape PATH] [--exit N]
+                      [--command 'ARGV ...' | --command-argv '["a","b c"]']
+                      [--machine M] [--box LABEL|--no-box]
                       [--artifact PATH] [--emit-edge] [--dry-run] [FILE]
                       # FILE or stdin: one /v1 JSON object, a journal line, or
                       # fleet CERT/RESULT text; prints the quilt-cell/v1 record.
+                      # --cell is the canonical address flag; the 0.1 spelling
+                      # stays accepted as a hidden alias (README).
+                      # --command-argv takes a JSON array of argv strings and
+                      # round-trips args with spaces/quotes exactly; the tape
+                      # record persists it as command_argv. --command stays a
+                      # space-split convenience (its split rides as command).
                       # --schema also works as an explicit override: for a
                       # non-registry payload it bypasses the sniffer (WARN on
                       # stderr) and emits a generic artifact.* cell. Without
@@ -60,6 +67,7 @@ struct IngestOpts {
     tape: Option<PathBuf>,
     exit: Option<u64>,
     command: Option<String>,
+    command_argv: Option<Vec<String>>,
     machine: Option<String>,
     box_label: Option<String>,
     no_box: bool,
@@ -80,12 +88,18 @@ fn parse_ingest(args: &[String]) -> Result<IngestOpts, String> {
         let a = args[i].as_str();
         match a {
             "--schema" => o.schema = Some(getv(&mut i, "--schema")?),
-            "--address" | "--cell" => o.address = Some(getv(&mut i, "--address")?),
+            // --cell is canonical (design §3.2); --address stays as a hidden
+            // 0.1-compat alias (grid-PoC friction #7).
+            "--cell" | "--address" => o.address = Some(getv(&mut i, "--cell")?),
             "--tape" => o.tape = Some(PathBuf::from(getv(&mut i, "--tape")?)),
             "--artifact" => o.artifact = Some(PathBuf::from(getv(&mut i, "--artifact")?)),
             "--machine" => o.machine = Some(getv(&mut i, "--machine")?),
             "--box" => o.box_label = Some(getv(&mut i, "--box")?),
             "--command" => o.command = Some(getv(&mut i, "--command")?),
+            "--command-argv" => {
+                let raw = getv(&mut i, "--command-argv")?;
+                o.command_argv = Some(parse_argv_json(&raw)?);
+            }
             "--exit" => o.exit = Some(getv(&mut i, "--exit")?.parse().map_err(|_| "--exit needs a number".to_string())?),
             "--no-box" => o.no_box = true,
             "--emit-edge" => o.emit_edge = true,
@@ -191,9 +205,13 @@ fn cmd_ingest(args: &[String]) -> i32 {
         eprintln!("RESULT error=bad_address value={}", address);
         return 2;
     }
-    let command: Vec<String> = match &o.command {
-        Some(c) => c.split_whitespace().map(|w| w.to_string()).collect(),
-        None => vec!["fleet-cell".into(), "ingest".into(), o.file.clone().unwrap_or_else(|| "<stdin>".into())],
+    // Exact argv (friction #6): --command-argv passes through untouched;
+    // --command keeps its 0.1 space-split meaning; the record carries both
+    // (command = legacy array, command_argv = canonical exact argv).
+    let command: Vec<String> = match (&o.command_argv, &o.command) {
+        (Some(a), _) => a.clone(),
+        (None, Some(c)) => c.split_whitespace().map(|w| w.to_string()).collect(),
+        (None, None) => vec!["fleet-cell".into(), "ingest".into(), o.file.clone().unwrap_or_else(|| "<stdin>".into())],
     };
     let exit_code = o.exit.unwrap_or(0);
     let box_label = resolve_box(&o);
@@ -202,6 +220,9 @@ fn cmd_ingest(args: &[String]) -> i32 {
         &address, &sniffed.kind, &sniffed.payload_schema, &raw_sha, &payload,
         exit_code, &command, &box_label, &machine, &ts_token, &sniffed.trace, "push",
     );
+    // 0.2.0: canonical exact argv on the envelope (additive key); measurement
+    // copies it into the tape record.
+    env = cell::set_field(&env, "command_argv", Value::Arr(command.iter().map(|c| Value::Str(c.clone())).collect()));
 
     // Tape append (measurement side, design §2.2). Payload embedded iff its
     // canonical form is <= 64 KiB and no --artifact was requested; otherwise the
@@ -235,7 +256,7 @@ fn cmd_ingest(args: &[String]) -> i32 {
                     let h = rec.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let seq = rec.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
                     let prev = rec.get("prev_hash").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    env = set_field(&env, "tape", Value::obj(vec![
+                    env = cell::set_field(&env, "tape", Value::obj(vec![
                         ("path", Value::Str(tp.display().to_string())),
                         ("seq", Value::num_u(seq)),
                         ("line", Value::num_u(lineno as u64)),
@@ -244,7 +265,7 @@ fn cmd_ingest(args: &[String]) -> i32 {
                     ]));
                     // provenance caller cites the tape locus (design §2.3)
                     let caller = format!("fleet-cell@{}#seq={}:{}", file_name(tp), seq, &h[..usize::min(12, h.len())]);
-                    env = set_field(&env, "provenance", Value::obj(vec![
+                    env = cell::set_field(&env, "provenance", Value::obj(vec![
                         ("origin", Value::Str("push".into())),
                         ("caller", Value::Str(caller)),
                         ("trace", Value::Arr(sniffed.trace.iter().map(|t| Value::Str(t.clone())).collect())),
@@ -319,18 +340,21 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
 }
 
-/// Replace (or append) a top-level key in an envelope object, preserving order
-/// of the existing keys.
-fn set_field(env: &Value, key: &str, v: Value) -> Value {
-    let mut out = env.clone();
-    if let Value::Obj(m) = &mut out {
-        if let Some(slot) = m.iter_mut().find(|(k, _)| k == key) {
-            slot.1 = v;
-        } else {
-            m.push((key.to_string(), v));
-        }
+/// Parse a JSON array of strings into argv (friction #6). Anything else —
+/// invalid JSON, non-array, non-string elements — is a usage error (exit 2).
+fn parse_argv_json(raw: &str) -> Result<Vec<String>, String> {
+    match Value::parse(raw) {
+        Ok(Value::Arr(items)) => items
+            .iter()
+            .enumerate()
+            .map(|(k, it)| match it {
+                Value::Str(s) => Ok(s.clone()),
+                other => Err(format!("--command-argv[{}]: expected a string, got {:?}", k, other)),
+            })
+            .collect(),
+        Ok(other) => Err(format!("--command-argv must be a JSON array of strings, got {:?}", other)),
+        Err(e) => Err(format!("--command-argv is not valid JSON: {}", e)),
     }
-    out
 }
 
 fn cmd_verify(args: &[String]) -> i32 {

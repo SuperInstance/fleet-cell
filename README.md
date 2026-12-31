@@ -27,6 +27,26 @@ crates.io and GitHub by the SuperInstance JS reference lib.
 - With `--tape PATH` it appends a witness record **without changing the tape
   format**: all new fields ride inside `measurement` (design §2.1/§2.2), so
   `tape.py`/`verify_tape.py` keep working byte-for-byte.
+- 0.2.0 (grid-PoC friction fixes, all additive):
+  - **`cell_kind` on the tape** — the §1.2 cell kind (measurement / diff /
+    inspect / energy-run / codec-cert / patch / sync-link / certificate / …) is
+    persisted inside `measurement` next to the `kind:"fleet-cell"`
+    discriminator, so consumers stop re-deriving it. Pre-0.2 records (e.g. the
+    grid PoC tape) have no `cell_kind`: read it with
+    `cell::persisted_cell_kind` (None → `cell::kind_from_schema(payload_schema)`).
+  - **`--cell` is the canonical address flag** (design §3.2, same as
+    `edge --cell`); the 0.1 `--address` spelling keeps working as a hidden
+    compatibility alias and stays out of `--help`.
+  - **`--command-argv '["box-state","energy","--","timeout 5 sha256sum
+    /dev/zero"]'`** round-trips argv exactly (a JSON array of strings; bad
+    input exits 2). The record persists it as `command_argv` (canonical,
+    exact); `command` keeps its 0.1 space-split meaning — when only
+    `--command` was given, `command_argv` mirrors the same array.
+    Prefer `command_argv` in new consumers.
+  - **payload_ref path is tested**: payloads whose canonical JSON exceeds
+    `EMBED_MAX` (64 KiB) are stored under `<tape dir>/artifacts/` and the
+    record carries the relative `payload_ref` (chain still verifies in Rust
+    and verify_tape.py); smaller payloads stay inline.
 - `fleet-cell verify --tape PATH` re-walks any tape with `verify_tape.py`
   semantics and pinpoints the first broken link.
 - `fleet-cell edge --cell CELL.json` prints the frozen wire-edge v1 projection
@@ -58,6 +78,10 @@ lands, **`payload_sha256` is defined as sha256 over the ORIGINAL input bytes**
   add `payload_sha256_canonical` without touching the tape format.
 - The tape CHAIN hash is unaffected — it is computed by this crate's own writer
   with the parity rules above, and cross-verified against the real Python tapes.
+
+> Not in 0.2.0 (0.3 candidates, see CHANGELOG): ed25519 signed-head
+> manifest verification (`verify --manifest`, the verify_tape.py counterpart)
+> and the `log` / `link` / `template` activation modes.
 
 ## Example
 

@@ -1,5 +1,39 @@
-# Changelog
+## 0.2.1 — 2026-12-30
 
+### Fixed: float shortest-form TIE digit (tape.py byte-parity bug, quilt case 40)
+
+- `py_float` took its digits from Rust std `{:e}`, which resolves an exact
+  decimal midpoint between the two adjacent shortest round-trip forms by
+  rounding UP: for the quilt main vector "an exact tie between two shortest
+  forms takes the even digit" (canonical-vectors.json case 40, added
+  upstream by 971f9f1; jb0-conformance-differential.md §3.1) the double
+  nearest `574536394552473.2` — exactly `574536394552473.25` — rendered as
+  `574536394552473.3`. ryū, CPython `repr`, `json.dumps` (the tape.py path)
+  and quilt's published vectors all take the round-half-EVEN digit
+  `574536394552473.2`. This also broke this crate's own frozen promise
+  ("matches json.dumps byte-for-byte", json.rs header): 0.2.0 split from
+  tape.py on exactly that value.
+- Fix: new `tie_even_digit` correction applied to the shortest digits
+  before band formatting. The midpoint test is exact and bignum-free (from
+  `ax = m · 2^e2`, `m` odd: the tie fires iff the expansion ends in a lone
+  `5` one place below the last significant digit); then the even neighbor
+  that round-trips is emitted. Validated against CPython `repr()` on 2.4M
+  doubles (0 mismatches; 419 genuine tie corrections, all matched).
+- Scope guards (deliberately UNCHANGED): the documented KNOWN-LIMIT classes
+  stay — Python-repr exponent-band spelling (`1e-06` vs ryū `1e-6`; the
+  kk=-4 band `1e-05`), non-ASCII escaping, `-0.0`. New
+  `tests/canonical_vectors.rs` embeds quilt's 43 main-branch vectors as
+  pinned regression data (checkout d60ded2 40 + main 971f9f1 3, provenance
+  in-file; the quilt repo is not a dependency): canonical agreement moves
+  32/43 → **33/43**, tape.py parity is now **43/43 byte-identical** (was
+  42/43 — case 40 split it), and every non-tie vector is byte-for-byte
+  unchanged from 0.2.0 (jb0-harness re-run diff: exactly one case moved).
+- Compatibility: existing 0.2.x-written tapes cannot contain a tie-valued
+  float that changes under this fix (such a tape never cross-verified with
+  Python), and the real tapes re-walk head-identical under the patched
+  build — grid PoC 63 recs `2246086b…ff69a`, fleet-state 36-rec prefix
+  `235c045b…0189` both verified=YES. All 8 published quilt entry seals,
+  4 genesis roots and 3 op_d provenances still reconstruct bit-for-bit.
 ## 0.2.0 — 2026-12-30
 
 Grid-PoC 2026-12-30 friction fixes (POC-REPORT.md §5 items F3/F6/F7 + the

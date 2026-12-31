@@ -27,6 +27,11 @@ crates.io and GitHub by the SuperInstance JS reference lib.
 - With `--tape PATH` it appends a witness record **without changing the tape
   format**: all new fields ride inside `measurement` (design §2.1/§2.2), so
   `tape.py`/`verify_tape.py` keep working byte-for-byte.
+- 0.2.1 (bug fix, all additive): the float shortest-form TIE digit now
+  matches CPython `repr`/ryū (jb0-conformance-differential.md §3.1, quilt
+  canonical-vectors case 40) — restores the tape.py byte-parity promise
+  (43/43 vectors pinned in tests/canonical_vectors.rs); existing tape
+  chains re-verify head-identical.
 - 0.2.0 (grid-PoC friction fixes, all additive):
   - **`cell_kind` on the tape** — the §1.2 cell kind (measurement / diff /
     inspect / energy-run / codec-cert / patch / sync-link / certificate / …) is

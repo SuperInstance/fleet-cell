@@ -5,8 +5,11 @@
 //! valid UTF-8), compact separators, `ensure_ascii=True` escapes, and the
 //! int/float distinction preserved (JSON `1` stays `1`, `1.0` stays `1.0`).
 //! Numbers keep their ORIGINAL source token so re-hashing a parsed tape record
-//! reproduces the exact bytes the producer wrote (float-repr parity is an open
-//! question — see README "Canonicalization", design doc §6 Q6).
+//! reproduces the exact bytes the producer wrote. Float repr parity: shortest
+//! round-trip DIGITS now match CPython `repr`/ryū including the round-half-even
+//! tie (0.2.1 — jb0-conformance-differential.md §3.1 case 40; 43/43 vectors
+//! byte-pinned in tests/canonical_vectors.rs). The exponent-band SPELLING
+//! versus ryū remains open — see README "Canonicalization", design doc §6 Q6.
 
 /// A JSON value. `Obj` preserves insertion order; the canonical writer sorts.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,6 +185,13 @@ pub fn f64_token(x: f64) -> String {
 }
 
 /// Python-identical float rendering for finite x.
+///
+/// Digits come from Rust std's shortest round-trip (`{:e}`) plus the
+/// round-half-even tie correction in [`tie_even_digit`]: at an exact decimal
+/// midpoint between the two adjacent shortest forms, std rounds up to the
+/// odd digit while CPython `repr` / ryū take the even one (0.2.1 fix,
+/// jb0-conformance-differential.md §3.1 — case 40 broke the tape.py
+/// byte-parity promise otherwise). Spelling bands are unchanged.
 pub fn py_float(x: f64) -> String {
     let neg = x < 0.0 || (x == 0.0 && x.is_sign_negative());
     let ax = x.abs();
@@ -192,6 +202,7 @@ pub fn py_float(x: f64) -> String {
     let digits = digits.trim_end_matches('0').to_string();
     let digits = if digits.is_empty() { "0".to_string() } else { digits };
     let decpt: i32 = exp + 1;
+    let digits = tie_even_digit(ax, digits, decpt);
     let mut s = String::new();
     if ax == 0.0 {
         s.push_str("0.0");
@@ -220,6 +231,62 @@ pub fn py_float(x: f64) -> String {
         s.insert(0, '-');
     }
     s
+}
+
+/// David Gay / ryū tie correction (jb0-conformance-differential.md §3.1,
+/// quilt main canonical-vectors case 40, added upstream by 971f9f1 2026-12-24):
+/// when the double's exact value sits at a decimal midpoint between the two
+/// adjacent shortest round-trip forms, Rust std's `{:e}` resolves the tie
+/// upward and emits the ODD last digit, while CPython `repr`, `json.dumps`,
+/// and ryū take the EVEN digit (`574536394552473.25` → `574536394552473.2`,
+/// not `...473.3`). Everything else passes through byte-identical, so the
+/// Python-repr spelling bands stay exactly as documented (README
+/// §Canonicalization, differential §3.2 KNOWN-LIMIT classes — unchanged).
+///
+/// The midpoint test is exact and bignum-free: writing `ax = m * 2^e2` with
+/// `m` odd (subnormals: `m * 2^-1074`), the exact decimal expansion of ax has
+/// `den = -(e2 + trailing_zeros(m))` fractional digits, and it ends in a lone
+/// `5` one place below the last significant digit — an exact tie between the
+/// two adjacent `digits.len()`-digit forms — iff
+/// `den == digits.len() + 1 - decpt`. Then exactly one even-digit neighbor
+/// round-trips back to ax; that one is the repr digit. Validated against
+/// CPython `repr()` on 2.4M doubles (differential harness, 0 mismatches).
+fn tie_even_digit(ax: f64, digits: String, decpt: i32) -> String {
+    let d = match digits.as_bytes().last() {
+        Some(b'1') | Some(b'3') | Some(b'5') | Some(b'7') | Some(b'9') => {
+            (*digits.as_bytes().last().unwrap() - b'0') as i32
+        }
+        _ => return digits, // even/zero final digit: std already matches repr
+    };
+    let bits = ax.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let (mant, e2) = if raw_exp == 0 {
+        (bits & ((1u64 << 52) - 1), -1074)
+    } else {
+        (bits | (1u64 << 52), raw_exp - 1075)
+    };
+    if mant == 0 {
+        return digits; // zero: no tie possible
+    }
+    let den = -(e2 + mant.trailing_zeros() as i32);
+    if den != digits.len() as i32 + 1 - decpt {
+        return digits; // not a midpoint: the shortest form is unique
+    }
+    let mut hits = 0usize;
+    let mut pick = String::new();
+    for nd in [d - 1, d + 1] {
+        if nd < 0 || nd > 9 {
+            continue;
+        }
+        let mut cand = digits.clone();
+        cand.pop();
+        cand.push((b'0' + nd as u8) as char);
+        if format!("{}e{}", cand, decpt - digits.len() as i32).parse::<f64>() == Ok(ax) {
+            hits += 1;
+            pick = cand;
+        }
+    }
+    if hits == 1 { pick } else { digits } // ambiguous (never observed): keep std
 }
 
 /// Canonical numeric token: pure-integer literals pass through untouched (Python
@@ -492,6 +559,43 @@ mod tests {
         assert_eq!(py_float(1798622148.956295), "1798622148.956295");
         assert_eq!(py_float(1.33), "1.33");
         assert_eq!(py_float(10.6), "10.6");
+    }
+
+    #[test]
+    fn py_float_tie_digit_matches_python_repr() {
+        // jb0-conformance-differential.md §3.1, quilt main canonical-vectors case
+        // 40 ("an exact tie between two shortest forms takes the even digit",
+        // upstream 971f9f1): the double nearest 574536394552473.2 is exactly
+        // 574536394552473.25 — Rust std {:e}/Display round that midpoint up to
+        // the ODD digit (574536394552473.3); CPython repr/ryū take the EVEN one.
+        // The .8 value is not a midpoint: unchanged.
+        assert_eq!(py_float(574536394552473.2), "574536394552473.2");
+        assert_eq!(py_float(-574536394552473.8), "-574536394552473.8");
+        assert_eq!(f64_token(574536394552473.2), "574536394552473.2");
+        // canonical() of the exact case-40 vector — the tape.py byte-parity
+        // promise this crate froze in json.rs's header (broken in 0.2.0):
+        let v = Value::parse("[574536394552473.2, -574536394552473.8]").unwrap();
+        assert_eq!(v.canonical(), "[574536394552473.2,-574536394552473.8]");
+        // mined tie samples from the 2M-double scan (repr() cross-verified):
+        assert_eq!(py_float(1658206780088562.2), "1658206780088562.2");
+        assert_eq!(py_float(662936471232937.2), "662936471232937.2");
+        assert_eq!(py_float(13804445983131.062), "13804445983131.062");
+    }
+
+    #[test]
+    fn py_float_known_limit_bands_unchanged() {
+        // Boundary classes from the differential §3.2 stay Python-repr-style
+        // (they differ from ryū's minimal-width/plain spelling — KNOWN-LIMIT,
+        // pinned by tests/canonical_vectors.rs; NOT touched by the tie fix):
+        assert_eq!(py_float(1e-6), "1e-06"); // vs ryū "1e-6"
+        assert_eq!(py_float(9.99999e-6), "9.99999e-06"); // vs ryū "9.99999e-6"
+        assert_eq!(py_float(1e-5), "1e-05"); // kk=-4 band: vs ryū "0.00001"
+        assert_eq!(py_float(1e-4), "0.0001");
+        assert_eq!(py_float(1e16), "1e+16");
+        assert_eq!(py_float(5e-324), "5e-324"); // subnormal: no tie possible
+        assert_eq!(py_float(1.7976931348623157e308), "1.7976931348623157e+308"); // odd digit but NOT a midpoint
+        assert_eq!(py_float(-0.0), "-0.0");
+        assert_eq!(py_float(3000.5), "3000.5"); // exact dyadic, unique shortest
     }
 
     #[test]

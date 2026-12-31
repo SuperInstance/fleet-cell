@@ -1,0 +1,1 @@
+{"schema": "gguf-inspect/v1", "cmd": "info", "path": "/home/operator/models/LFM2-350M/LFM2-350M-Q4_K_M.gguf", "header": {"version": 3, "architecture": "lfm2", "name": "LFM2 350M", "tensor_count": 148}, "digest": {"header_sha256": "5deb0b6338a6b57c933573915fd849d93f152e025b486e4a29619736ef38e92d", "partial": true, "bytes_hashed": 1048576}, "tensors_sampled": 8}

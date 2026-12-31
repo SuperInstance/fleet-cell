@@ -1,0 +1,1 @@
+{"schema": "joint-tape-manifest/v1", "created": "2026-12-30T15:00:00Z", "devices": ["thor", "unoq-imola-aarch64"], "joint_head_sha256": "ecef0206ab64b49171a3ec65b16e52ff7a7148fb0e399887ecbfdb300190aef1", "cross_device_witnesses": 2}

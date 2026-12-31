@@ -129,3 +129,68 @@ fn cert_lines_text_ingest() {
     std::fs::remove_file(&f).ok();
     std::fs::remove_file(&tape).ok();
 }
+
+// --- cert-lane-2026-12-30 regressions (friction #1 and #4) -----------------
+
+#[test]
+fn ingest_dcert_dsse_envelope_with_schema_override() {
+    // Repro of the lane's failed call:
+    //   fleet-cell ingest --schema determinism-cert/2 certs/cert-gguf-xdev.json
+    //   -> RESULT error=schema_sniff ... rc=2 (0.1.0). 0.1.1: --schema is an
+    // explicit override: generic certificate cell, WARN, rc=0, tape intact.
+    let tape = tmp("ovr.jsonl");
+    let out = bin()
+        .args(["ingest", "--no-box", "--schema", "determinism-cert/2", "--tape"])
+        .arg(&tape)
+        .arg(fixtures().join("dcert-dsse-envelope.json"))
+        .output()
+        .unwrap();
+    let so = String::from_utf8_lossy(&out.stdout);
+    let se = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {se}");
+    assert!(so.contains("RESULT cell=artifact."), "{}", so);
+    assert!(so.contains("kind=certificate payload_schema=determinism-cert/2"), "{}", so);
+    assert!(se.contains("WARN schema_override"), "{}", se);
+    let v = bin().args(["verify", "--tape"]).arg(&tape).output().unwrap();
+    assert!(v.status.success(), "tape verify: {}", String::from_utf8_lossy(&v.stdout));
+    std::fs::remove_file(&tape).ok();
+}
+
+#[test]
+fn ingest_joint_manifest_override_and_untagged_still_strict() {
+    // Tagged-but-unknown schema WITH --schema -> override cell (manifest kind).
+    let out = bin()
+        .args(["ingest", "--no-box", "--schema", "joint-tape-manifest/v1", "--dry-run"])
+        .arg(fixtures().join("joint-tape-manifest.json"))
+        .output()
+        .unwrap();
+    let so = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(so.contains("kind=manifest"), "{}", so);
+    // Anchors on the nested joint digest? joint_head_sha256 is not in
+    // DIGEST_NAMES; anchor falls back to payload sha12 — stable either way.
+    // Same input WITHOUT --schema must still exit 2 (never guess silently).
+    let out = bin()
+        .args(["ingest", "--no-box", "--dry-run"])
+        .arg(fixtures().join("joint-tape-manifest.json"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown schema"));
+}
+
+#[test]
+fn nested_digest_lands_in_cell_address() {
+    // Friction #4: real gguf-inspect 0.2 nests digest.header_sha256; 0.1.0
+    // addressed the cell by payload hash (gguf.3dcd6a5203aa…), losing model
+    // lineage. 0.1.1 must emit gguf.5deb0b6338a6.inspect.
+    let out = bin()
+        .args(["ingest", "--no-box", "--dry-run"])
+        .arg(fixtures().join("gguf-inspect-nested.json"))
+        .output()
+        .unwrap();
+    let so = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(so.contains("RESULT cell=gguf.5deb0b6338a6.inspect kind=inspect"), "{}", so);
+    assert!(!so.contains("kind=inspect payload_schema=gguf-inspect/v1 payload_sha256=3dcd6a5203aa") || so.contains("cell=gguf.5deb0b6338a6"));
+}

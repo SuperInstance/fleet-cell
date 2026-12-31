@@ -19,7 +19,11 @@ USAGE:
                       [--command 'ARGV ...'] [--machine M] [--box LABEL|--no-box]
                       [--artifact PATH] [--emit-edge] [--dry-run] [FILE]
                       # FILE or stdin: one /v1 JSON object, a journal line, or
-                      # fleet CERT/RESULT text; prints the quilt-cell/v1 record
+                      # fleet CERT/RESULT text; prints the quilt-cell/v1 record.
+                      # --schema also works as an explicit override: for a
+                      # non-registry payload it bypasses the sniffer (WARN on
+                      # stderr) and emits a generic artifact.* cell. Without
+                      # --schema unknown schemas still exit 2.
     fleet-cell verify --tape PATH [--json]      # re-walk chain, pinpoint first break
     fleet-cell edge --cell CELL.json            # wire edge v1 projection (compat §1)
     fleet-cell --version | --help
@@ -140,10 +144,22 @@ fn cmd_ingest(args: &[String]) -> i32 {
         };
         let mut s = match cell::sniff(&v, &machine, &raw_sha) {
             Ok(s) => s,
-            Err(e) => {
-                eprintln!("RESULT error=schema_sniff detail={}", e);
-                return 2;
-            }
+            Err(e) => match &o.schema {
+                // 0.1.1: --schema is an explicit override — the registry
+                // sniffer's refusal becomes a warning and the payload lands
+                // in a generic artifact cell (cert-lane friction #1).
+                Some(tag) => {
+                    eprintln!(
+                        "WARN schema_override tag={} detail=registry sniffer refused ({}); emitting generic artifact cell",
+                        tag, e
+                    );
+                    cell::sniff_override(tag, &v, &raw_sha)
+                }
+                None => {
+                    eprintln!("RESULT error=schema_sniff detail={}", e);
+                    return 2;
+                }
+            },
         };
         if let Some(tag) = &o.schema {
             s.payload_schema = tag.clone();

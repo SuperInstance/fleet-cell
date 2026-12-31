@@ -97,12 +97,7 @@ pub fn sniff(v: &Value, machine: &str, raw_sha256: &str) -> Result<Sniffed, Stri
             )
         }
         "gguf-inspect/v1" => {
-            let h = v
-                .get("header_sha256")
-                .or_else(|| v.get("whole_file_sha256"))
-                .and_then(|s| s.as_str())
-                .map(sha12)
-                .unwrap_or_else(|| anchor.clone());
+            let h = find_digest(v).map(|s| sha12(&s)).unwrap_or_else(|| anchor.clone());
             (tag.clone(), "inspect".into(), format!("gguf.{}.inspect", h), vec![])
         }
         "nvfp4-codec/v1" => {
@@ -119,7 +114,7 @@ pub fn sniff(v: &Value, machine: &str, raw_sha256: &str) -> Result<Sniffed, Stri
             (tag.clone(), "certificate".into(), format!("evidence.{}.{}", rep, anchor), vec![])
         }
         "fleet-cert/v1" => {
-            let h = v.get("header_sha256").or_else(|| v.get("file_sha256")).and_then(|s| s.as_str()).map(sha12).unwrap_or_else(|| anchor.clone());
+            let h = find_digest(v).map(|s| sha12(&s)).unwrap_or_else(|| anchor.clone());
             (tag.clone(), "certificate".into(), format!("cert.{}.issue", h), vec![format!("gguf.{}.inspect", h)])
         }
         "" => {
@@ -144,6 +139,65 @@ pub fn sniff(v: &Value, machine: &str, raw_sha256: &str) -> Result<Sniffed, Stri
         other => return Err(format!("unknown schema {:?}; top-level keys: {}", other, top_keys(v))),
     };
     Ok(Sniffed { payload_schema, kind, address, trace })
+}
+
+/// Names that carry a model/file digest in fleet /v1 payloads.
+pub const DIGEST_NAMES: [&str; 4] =
+    ["header_sha256", "file_sha256", "whole_file_sha256", "sha256"];
+
+fn is_hex(s: &str) -> bool {
+    s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Locate a hex digest field: top-level keys first (0.1.0 behaviour), then
+/// nested one and two levels down. Real gguf-inspect 0.2 output nests
+/// `digest.header_sha256` and fleet-cert nests `model.header_sha256`, so
+/// without this the cell address falls back to the payload hash and model
+/// lineage is lost (cert-lane friction #4).
+pub fn find_digest(v: &Value) -> Option<String> {
+    let mut frontier: Vec<&Value> = vec![v];
+    for _depth in 0..3 {
+        let mut next = Vec::new();
+        for obj in frontier.iter().filter_map(|x| match x {
+            Value::Obj(m) => Some(m),
+            _ => None,
+        }) {
+            for (k, val) in obj {
+                match val {
+                    Value::Str(s)
+                        if DIGEST_NAMES.contains(&k.as_str()) && is_hex(s) =>
+                    {
+                        return Some(s.clone())
+                    }
+                    Value::Obj(_) => next.push(val),
+                    _ => {}
+                }
+            }
+        }
+        frontier = next;
+    }
+    None
+}
+
+/// Explicit-override sniff for payloads the registry sniffer refuses — used
+/// ONLY when `--schema` was passed (cert-lane friction #1: the sniffer must
+/// not be a hard block on the newest artifact classes: dcert DSSE envelopes,
+/// joint-tape-manifest, deploy manifests). Kind is inferred from the tag,
+/// the address anchors on a nested digest when one exists, else on the
+/// payload hash, always under the `artifact.` namespace so override cells
+/// stay distinguishable from registry-sniffed ones. Without `--schema` the
+/// sniffer still refuses (never guesses silently — 0.1.0 discipline).
+pub fn sniff_override(tag: &str, v: &Value, raw_sha256: &str) -> Sniffed {
+    let schema = if tag.is_empty() { "unknown/v0".to_string() } else { tag.to_string() };
+    let kind = if schema.contains("cert") {
+        "certificate"
+    } else if schema.contains("manifest") {
+        "manifest"
+    } else {
+        "artifact"
+    };
+    let anchor = find_digest(v).map(|s| sha12(&s)).unwrap_or_else(|| sha12(raw_sha256));
+    Sniffed { payload_schema: schema, kind: kind.to_string(), address: format!("artifact.{anchor}"), trace: vec![] }
 }
 
 /// Sniff TEXT input (fleet-cert CERT/RESULT lines, box-state energy roll-ups).
@@ -332,6 +386,46 @@ mod tests {
         assert_eq!((s.kind.as_str(), s.payload_schema.as_str(), s.address.as_str()), ("patch", "gguf-journal/v1", "gguf.patch.abcdef012345.0"));
         let s = sniff(&v(r#"{"airtime_us":123.5,"profile":"lora-eu868-dr3"}"#), "thor", "0").unwrap();
         assert_eq!((s.kind.as_str(), s.address.as_str()), ("sync-link", "sync.link.lora-eu868-dr3"));
+    }
+
+    #[test]
+    fn nested_digest_anchor() {
+        // gguf-inspect 0.2 nests under digest.*; fleet-cert under model.*
+        let s = sniff(
+            &v(r#"{"schema":"gguf-inspect/v1","digest":{"header_sha256":"5deb0b6338a6b57c933573915fd849d93f152e025b486e4a29619736ef38e92d","partial":true,"bytes_hashed":1048576}}"#),
+            "thor",
+            "3dcd6a5203aa4c1ec8a90fc2c3f961e20e6b1f40a4b818df5407faab53b1b280",
+        )
+        .unwrap();
+        assert_eq!(s.address, "gguf.5deb0b6338a6.inspect");
+        let s = sniff(&v(r#"{"schema":"fleet-cert/v1","model":{"header_sha256":"5deb0b6338a6b57c933573915fd849d93f152e025b486e4a29619736ef38e92d"}}"#), "thor", "0")
+            .unwrap();
+        assert_eq!(s.address, "cert.5deb0b6338a6.issue");
+        // top-level still wins (0.1.0 parity)
+        let s = sniff(&v(r#"{"schema":"gguf-inspect/v1","header_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","digest":{"header_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#), "thor", "0")
+            .unwrap();
+        assert_eq!(s.address, "gguf.aaaaaaaaaaaa.inspect");
+    }
+
+    #[test]
+    fn schema_override_generic_cell() {
+        let s = sniff_override(
+            "determinism-cert/2",
+            &v(r#"{"payload":"eyJ0eXBlIjoi","payloadType":"application/vnd.in-toto+json","signatures":[]}"#),
+            "7eae9abb3ca34c1e8a90fc2c3f961e20e6b1f40a4b818df5407faab53b1b2801",
+        );
+        assert_eq!(
+            (s.kind.as_str(), s.payload_schema.as_str(), s.address.as_str()),
+            ("certificate", "determinism-cert/2", "artifact.7eae9abb3ca3")
+        );
+        let s = sniff_override(
+            "deploy-manifest/v1",
+            &v(r#"{"lane":"x","board":"thor","model":{"file_sha256":"aabbccddeeff00112233aabbccddeeff00112233aabbccddeeff00112233aabbccdd"}}"#),
+            "0",
+        );
+        assert_eq!((s.kind.as_str(), s.address.as_str()), ("manifest", "artifact.aabbccddeeff"));
+        // strict default: without an explicit tag the sniffer still refuses
+        assert!(sniff(&v(r#"{"payload":"x","payloadType":"y","signatures":[]}"#), "thor", "0").is_err());
     }
 
     #[test]

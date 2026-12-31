@@ -16,6 +16,14 @@ crates.io and GitHub by the SuperInstance JS reference lib.
   `csfl-link/v1`), plus fleet CERT/RESULT **text** (`fleet-cert/lines`,
   `box-state/energy-lines`) — sniffs the schema, derives the content-anchored
   cell address (design §1.3/§3.4), and prints the `quilt-cell/v1` envelope.
+- 0.1.1: `--schema S` is an **explicit override** — for a payload the
+  registry sniffer refuses (dcert DSSE envelopes, joint/deploy manifests),
+  ingest emits a generic `artifact.<sha12>` cell with the given tag and a
+  `WARN schema_override` line instead of exiting 2. Without `--schema`,
+  unknown schemas still exit 2 (never guesses silently). Digest anchors are
+  found nested (`digest.header_sha256`, `model.header_sha256`), so model
+  lineage lands in the address (`gguf.5deb0b6338a6.inspect`, not
+  `gguf.3dcd6a5203aa…`).
 - With `--tape PATH` it appends a witness record **without changing the tape
   format**: all new fields ride inside `measurement` (design §2.1/§2.2), so
   `tape.py`/`verify_tape.py` keep working byte-for-byte.

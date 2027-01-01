@@ -31,6 +31,12 @@ fn ingest_boxstate_roundtrip() {
             "--tape",
             tape.to_str().unwrap(),
             "--no-box",
+            // The cell address is box.<machine>.state and the machine name
+            // defaults to the host's /etc/hostname. Pin it, so this test
+            // asserts the same address on every runner instead of only on a
+            // box that happens to be named "thor".
+            "--machine",
+            "thor",
             "--command",
             "box-state json",
         ])

@@ -41,7 +41,7 @@ pub fn slug(s: &str) -> String {
         out.pop();
     }
     if out.is_empty() {
-        out.push_str("x");
+        out.push('x');
     }
     out.chars().take(64).collect()
 }
@@ -71,7 +71,11 @@ pub struct Sniffed {
 /// (0.1.0 payload_sha256 definition — see README "Canonicalization").
 /// Err on unknown schema: never guess an address silently.
 pub fn sniff(v: &Value, machine: &str, raw_sha256: &str) -> Result<Sniffed, String> {
-    let tag = v.get("schema").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let tag = v
+        .get("schema")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
     let anchor = sha12(raw_sha256);
     let (payload_schema, kind, address, trace) = match tag.as_str() {
         "box-state/v1" => {
@@ -79,9 +83,19 @@ pub fn sniff(v: &Value, machine: &str, raw_sha256: &str) -> Result<Sniffed, Stri
             let has_energy = v.get("energy").is_some() || v.get("joules").is_some();
             if has_energy {
                 let ts = v.get("unix_ts").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                (tag.clone(), "energy-run".into(), format!("box.{}.energy.{}", machine, ts as u64), vec![])
+                (
+                    tag.clone(),
+                    "energy-run".into(),
+                    format!("box.{}.energy.{}", machine, ts as u64),
+                    vec![],
+                )
             } else {
-                (tag.clone(), "measurement".into(), format!("box.{}.state", machine), vec![])
+                (
+                    tag.clone(),
+                    "measurement".into(),
+                    format!("box.{}.state", machine),
+                    vec![],
+                )
             }
         }
         "weight-diff/v1" => {
@@ -93,57 +107,161 @@ pub fn sniff(v: &Value, machine: &str, raw_sha256: &str) -> Result<Sniffed, Stri
                 tag.clone(),
                 "diff".into(),
                 format!("gguf.diff.{}.{}", sa, sb),
-                vec![format!("gguf.{}.inspect", sa), format!("gguf.{}.inspect", sb)],
+                vec![
+                    format!("gguf.{}.inspect", sa),
+                    format!("gguf.{}.inspect", sb),
+                ],
             )
         }
         "gguf-inspect/v1" => {
-            let h = find_digest(v).map(|s| sha12(&s)).unwrap_or_else(|| anchor.clone());
-            (tag.clone(), "inspect".into(), format!("gguf.{}.inspect", h), vec![])
+            let h = find_digest(v)
+                .map(|s| sha12(&s))
+                .unwrap_or_else(|| anchor.clone());
+            (
+                tag.clone(),
+                "inspect".into(),
+                format!("gguf.{}.inspect", h),
+                vec![],
+            )
         }
         "nvfp4-codec/v1" => {
-            let name = v.get("tensor").and_then(|t| t.get("name")).and_then(|s| s.as_str()).map(slug_basename).unwrap_or_else(|| anchor.clone());
-            let op = v.get("op").and_then(|s| s.as_str()).map(slug_basename).unwrap_or_else(|| "op".into());
-            (tag.clone(), "codec-cert".into(), format!("codec.nvfp4.{}.{}", name, op), vec![])
+            let name = v
+                .get("tensor")
+                .and_then(|t| t.get("name"))
+                .and_then(|s| s.as_str())
+                .map(slug_basename)
+                .unwrap_or_else(|| anchor.clone());
+            let op = v
+                .get("op")
+                .and_then(|s| s.as_str())
+                .map(slug_basename)
+                .unwrap_or_else(|| "op".into());
+            (
+                tag.clone(),
+                "codec-cert".into(),
+                format!("codec.nvfp4.{}.{}", name, op),
+                vec![],
+            )
         }
         "uma-guard/v1" => {
             let ts = v.get("unix_ts").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            (tag.clone(), "measurement".into(), format!("box.{}.guard.{}", machine, ts as u64), vec![])
+            (
+                tag.clone(),
+                "measurement".into(),
+                format!("box.{}.guard.{}", machine, ts as u64),
+                vec![],
+            )
         }
         "fleet-evidence/v1" => {
-            let rep = v.get("report").and_then(|s| s.as_str()).map(slug_basename).unwrap_or_else(|| "report".into());
-            (tag.clone(), "certificate".into(), format!("evidence.{}.{}", rep, anchor), vec![])
+            let rep = v
+                .get("report")
+                .and_then(|s| s.as_str())
+                .map(slug_basename)
+                .unwrap_or_else(|| "report".into());
+            (
+                tag.clone(),
+                "certificate".into(),
+                format!("evidence.{}.{}", rep, anchor),
+                vec![],
+            )
         }
         "fleet-cert/v1" => {
-            let h = find_digest(v).map(|s| sha12(&s)).unwrap_or_else(|| anchor.clone());
-            (tag.clone(), "certificate".into(), format!("cert.{}.issue", h), vec![format!("gguf.{}.inspect", h)])
+            let h = find_digest(v)
+                .map(|s| sha12(&s))
+                .unwrap_or_else(|| anchor.clone());
+            (
+                tag.clone(),
+                "certificate".into(),
+                format!("cert.{}.issue", h),
+                vec![format!("gguf.{}.inspect", h)],
+            )
         }
         "" => {
             // untagged: journal line vs csfl report (design §3.4)
             if v.get("sha256_before").is_some() && v.get("backup_path").is_some() {
-                let b = sha12(v.get("sha256_before").and_then(|s| s.as_str()).unwrap_or(""));
-                let seq = v.get("seq").and_then(|s| s.as_u64()).map(|x| x.to_string()).unwrap_or_else(|| anchor.clone());
-                ("gguf-journal/v1".into(), "patch".into(), format!("gguf.patch.{}.{}", b, seq), vec![format!("gguf.{}.inspect", b)])
-            } else if v.get("airtime_us").is_some() || v.get("airtime").is_some() || v.get("converged").is_some() {
-                let prof = v.get("profile").or_else(|| v.get("link")).and_then(|s| s.as_str()).map(slug_basename).unwrap_or_else(|| anchor.clone());
+                let b = sha12(
+                    v.get("sha256_before")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or(""),
+                );
+                let seq = v
+                    .get("seq")
+                    .and_then(|s| s.as_u64())
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| anchor.clone());
+                (
+                    "gguf-journal/v1".into(),
+                    "patch".into(),
+                    format!("gguf.patch.{}.{}", b, seq),
+                    vec![format!("gguf.{}.inspect", b)],
+                )
+            } else if v.get("airtime_us").is_some()
+                || v.get("airtime").is_some()
+                || v.get("converged").is_some()
+            {
+                let prof = v
+                    .get("profile")
+                    .or_else(|| v.get("link"))
+                    .and_then(|s| s.as_str())
+                    .map(slug_basename)
+                    .unwrap_or_else(|| anchor.clone());
                 if v.get("scenario").is_some() {
-                    let sc = slug_basename(v.get("scenario").and_then(|s| s.as_str()).unwrap_or("sim"));
-                    let seed = v.get("seed").and_then(|s| s.as_u64()).map(|x| x.to_string()).unwrap_or_else(|| "0".into());
-                    ("csfl-link/v1".into(), "sync-link".into(), format!("sync.sim.{}.{}", sc, seed), vec![])
+                    let sc =
+                        slug_basename(v.get("scenario").and_then(|s| s.as_str()).unwrap_or("sim"));
+                    let seed = v
+                        .get("seed")
+                        .and_then(|s| s.as_u64())
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "0".into());
+                    (
+                        "csfl-link/v1".into(),
+                        "sync-link".into(),
+                        format!("sync.sim.{}.{}", sc, seed),
+                        vec![],
+                    )
                 } else {
-                    ("csfl-link/v1".into(), "sync-link".into(), format!("sync.link.{}", prof), vec![])
+                    (
+                        "csfl-link/v1".into(),
+                        "sync-link".into(),
+                        format!("sync.link.{}", prof),
+                        vec![],
+                    )
                 }
             } else {
                 return Err(format!("unknown schema: no \"schema\" key, not a journal line, no csfl smells; top-level keys: {}", top_keys(v)));
             }
         }
-        other => return Err(format!("unknown schema {:?}; top-level keys: {}", other, top_keys(v))),
+        other => {
+            // 0.3.0 extensible schema registry (additive): a tag the bespoke
+            // arms above do not handle is recognized ONLY when the registry
+            // table matches (tag, exact top-level key set). Everything else
+            // keeps the 0.2.x refusal verbatim — never guess silently.
+            if let Some(e) = crate::registry::lookup(other, v) {
+                let s = crate::registry::sniff(e, v, raw_sha256);
+                return Ok(s);
+            }
+            return Err(format!(
+                "unknown schema {:?}; top-level keys: {}",
+                other,
+                top_keys(v)
+            ));
+        }
     };
-    Ok(Sniffed { payload_schema, kind, address, trace })
+    Ok(Sniffed {
+        payload_schema,
+        kind,
+        address,
+        trace,
+    })
 }
 
 /// Names that carry a model/file digest in fleet /v1 payloads.
-pub const DIGEST_NAMES: [&str; 4] =
-    ["header_sha256", "file_sha256", "whole_file_sha256", "sha256"];
+pub const DIGEST_NAMES: [&str; 4] = [
+    "header_sha256",
+    "file_sha256",
+    "whole_file_sha256",
+    "sha256",
+];
 
 fn is_hex(s: &str) -> bool {
     s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit())
@@ -164,9 +282,7 @@ pub fn find_digest(v: &Value) -> Option<String> {
         }) {
             for (k, val) in obj {
                 match val {
-                    Value::Str(s)
-                        if DIGEST_NAMES.contains(&k.as_str()) && is_hex(s) =>
-                    {
+                    Value::Str(s) if DIGEST_NAMES.contains(&k.as_str()) && is_hex(s) => {
                         return Some(s.clone())
                     }
                     Value::Obj(_) => next.push(val),
@@ -188,7 +304,11 @@ pub fn find_digest(v: &Value) -> Option<String> {
 /// stay distinguishable from registry-sniffed ones. Without `--schema` the
 /// sniffer still refuses (never guesses silently — 0.1.0 discipline).
 pub fn sniff_override(tag: &str, v: &Value, raw_sha256: &str) -> Sniffed {
-    let schema = if tag.is_empty() { "unknown/v0".to_string() } else { tag.to_string() };
+    let schema = if tag.is_empty() {
+        "unknown/v0".to_string()
+    } else {
+        tag.to_string()
+    };
     let kind = if schema.contains("cert") {
         "certificate"
     } else if schema.contains("manifest") {
@@ -196,30 +316,47 @@ pub fn sniff_override(tag: &str, v: &Value, raw_sha256: &str) -> Sniffed {
     } else {
         "artifact"
     };
-    let anchor = find_digest(v).map(|s| sha12(&s)).unwrap_or_else(|| sha12(raw_sha256));
-    Sniffed { payload_schema: schema, kind: kind.to_string(), address: format!("artifact.{anchor}"), trace: vec![] }
+    let anchor = find_digest(v)
+        .map(|s| sha12(&s))
+        .unwrap_or_else(|| sha12(raw_sha256));
+    Sniffed {
+        payload_schema: schema,
+        kind: kind.to_string(),
+        address: format!("artifact.{anchor}"),
+        trace: vec![],
+    }
 }
 
 /// Sniff TEXT input (fleet-cert CERT/RESULT lines, box-state energy roll-ups).
 /// Returns Err if the text is not recognized fleet output.
-pub fn sniff_text(text: &str, machine: &str, raw_sha256: &str) -> Result<(String, Sniffed), String> {
+pub fn sniff_text(
+    text: &str,
+    machine: &str,
+    raw_sha256: &str,
+) -> Result<(String, Sniffed), String> {
     let cert: Vec<&str> = text.lines().filter(|l| l.starts_with("CERT ")).collect();
     let energy: Vec<&str> = text.lines().filter(|l| l.starts_with("RESULT ")).collect();
     let anchor = sha12(raw_sha256);
     if !cert.is_empty() {
-        Ok(("fleet-cert/lines".into(), Sniffed {
-            payload_schema: "fleet-cert/lines".into(),
-            kind: "certificate".into(),
-            address: format!("cert.{}.lines.{}", machine, anchor),
-            trace: vec![],
-        }))
+        Ok((
+            "fleet-cert/lines".into(),
+            Sniffed {
+                payload_schema: "fleet-cert/lines".into(),
+                kind: "certificate".into(),
+                address: format!("cert.{}.lines.{}", machine, anchor),
+                trace: vec![],
+            },
+        ))
     } else if energy.iter().any(|l| l.contains("cmd=")) {
-        Ok(("box-state/energy-lines".into(), Sniffed {
-            payload_schema: "box-state/energy-lines".into(),
-            kind: "energy-run".into(),
-            address: format!("box.{}.energy.{}", machine, anchor),
-            trace: vec![],
-        }))
+        Ok((
+            "box-state/energy-lines".into(),
+            Sniffed {
+                payload_schema: "box-state/energy-lines".into(),
+                kind: "energy-run".into(),
+                address: format!("box.{}.energy.{}", machine, anchor),
+                trace: vec![],
+            },
+        ))
     } else {
         Err("input is not JSON and has no CERT/RESULT fleet lines".into())
     }
@@ -227,13 +364,20 @@ pub fn sniff_text(text: &str, machine: &str, raw_sha256: &str) -> Result<(String
 
 fn slug_basename(p: &str) -> String {
     let base = p.rsplit(['/', '\\']).next().unwrap_or(p);
-    let stem = base.strip_suffix(".gguf").or_else(|| base.strip_suffix(".json")).unwrap_or(base);
+    let stem = base
+        .strip_suffix(".gguf")
+        .or_else(|| base.strip_suffix(".json"))
+        .unwrap_or(base);
     slug(stem)
 }
 
 fn top_keys(v: &Value) -> String {
     match v {
-        Value::Obj(m) => m.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(","),
+        Value::Obj(m) => m
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
         _ => "(not an object)".into(),
     }
 }
@@ -241,7 +385,8 @@ fn top_keys(v: &Value) -> String {
 pub fn valid_address(a: &str) -> bool {
     !a.is_empty()
         && a.len() <= 200
-        && a.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+        && a.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Build the quilt-cell/v1 envelope (design §3.3). `schema` is the first key.
@@ -276,11 +421,17 @@ pub fn envelope(
         ("box", Value::Str(box_label.into())),
         ("machine", Value::Str(machine.into())),
         ("ts", Value::Num(ts_token.into())),
-        ("provenance", Value::obj(vec![
-            ("origin", Value::Str(origin.into())),
-            ("caller", Value::Str(format!("fleet-cell@{}", env!("CARGO_PKG_VERSION")))),
-            ("trace", Value::Arr(tracev)),
-        ])),
+        (
+            "provenance",
+            Value::obj(vec![
+                ("origin", Value::Str(origin.into())),
+                (
+                    "caller",
+                    Value::Str(format!("fleet-cell@{}", env!("CARGO_PKG_VERSION"))),
+                ),
+                ("trace", Value::Arr(tracev)),
+            ]),
+        ),
         ("tape", Value::Null),
         ("capability", Value::Null),
     ])
@@ -320,7 +471,9 @@ pub fn measurement(cell: &Value, payload_in_tape: (&str, &Value)) -> Value {
 /// (`cell_kind`). None for pre-0.2 records (and for non-fleet measurements) —
 /// derive those with `kind_from_schema` on the record's `payload_schema`.
 pub fn persisted_cell_kind(m: &Value) -> Option<String> {
-    m.get("cell_kind").and_then(|v| v.as_str()).map(|s| s.to_string())
+    m.get("cell_kind")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 /// Fallback §1.2 kind mapping from a payload_schema tag — mirrors the
@@ -337,7 +490,9 @@ pub fn kind_from_schema(payload_schema: &str) -> Option<&'static str> {
         "gguf-journal/v1" => "patch",
         "csfl-link/v1" => "sync-link",
         "box-state/energy-lines" => "energy-run",
-        _ => return None,
+        // 0.3.0: registry tags resolve through the schema table (additive —
+        // these returned None in 0.2.x and stay None for unregistered tags).
+        _ => return crate::registry::kind_for(payload_schema),
     })
 }
 
@@ -373,7 +528,10 @@ pub fn edge(cell: &Value, seq: Option<u64>) -> Value {
     };
     let mut pairs = vec![
         ("v".to_string(), Value::num_u(1)),
-        ("cell".to_string(), cell.get("cell").cloned().unwrap_or(Value::Null)),
+        (
+            "cell".to_string(),
+            cell.get("cell").cloned().unwrap_or(Value::Null),
+        ),
         ("ts".to_string(), Value::num_f(ts_s * 1000.0)),
         ("before".to_string(), Value::Null),
         ("after".to_string(), after),
@@ -410,15 +568,26 @@ mod tests {
     #[test]
     fn slug_cleaning() {
         assert_eq!(slug("LFM2-350M-Q4_K_M.gguf"), "lfm2-350m-q4_k_m.gguf");
-        assert_eq!(slug_basename("/home/x/Qwen3-0.6B-GGUF/qwen3-0.6b-bf16.gguf"), "qwen3-0.6b-bf16");
+        assert_eq!(
+            slug_basename("/home/x/Qwen3-0.6B-GGUF/qwen3-0.6b-bf16.gguf"),
+            "qwen3-0.6b-bf16"
+        );
         assert_eq!(slug("a b/../c"), "a-b-..-c");
         assert!(valid_address(&slug("WEIRD name!@#")));
     }
 
     #[test]
     fn derive_box_state() {
-        let s = sniff(&v(r#"{"schema":"box-state/v1","unix_ts":1798673477.274}"#), "thor", &sha256_hex(b"x")).unwrap();
-        assert_eq!((s.kind.as_str(), s.address.as_str()), ("measurement", "box.thor.state"));
+        let s = sniff(
+            &v(r#"{"schema":"box-state/v1","unix_ts":1798673477.274}"#),
+            "thor",
+            &sha256_hex(b"x"),
+        )
+        .unwrap();
+        assert_eq!(
+            (s.kind.as_str(), s.address.as_str()),
+            ("measurement", "box.thor.state")
+        );
     }
 
     #[test]
@@ -433,12 +602,35 @@ mod tests {
     fn derive_inspect_codec_journal_csfl() {
         let s = sniff(&v(r#"{"schema":"gguf-inspect/v1","header_sha256":"5deb0b1c9a44aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#), "thor", "0").unwrap();
         assert_eq!(s.address, "gguf.5deb0b1c9a44.inspect");
-        let s = sniff(&v(r#"{"schema":"nvfp4-codec/v1","tensor":{"name":"q_proj_L0"},"op":"kat"}"#), "thor", "0").unwrap();
-        assert_eq!((s.kind.as_str(), s.address.as_str()), ("codec-cert", "codec.nvfp4.q_proj_l0.kat"));
+        let s = sniff(
+            &v(r#"{"schema":"nvfp4-codec/v1","tensor":{"name":"q_proj_L0"},"op":"kat"}"#),
+            "thor",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            (s.kind.as_str(), s.address.as_str()),
+            ("codec-cert", "codec.nvfp4.q_proj_l0.kat")
+        );
         let s = sniff(&v(r#"{"ts":1.0,"sha256_before":"abcdef0123456789","backup_path":"m.gguf.undo","target":"file"}"#), "thor", "0").unwrap();
-        assert_eq!((s.kind.as_str(), s.payload_schema.as_str(), s.address.as_str()), ("patch", "gguf-journal/v1", "gguf.patch.abcdef012345.0"));
-        let s = sniff(&v(r#"{"airtime_us":123.5,"profile":"lora-eu868-dr3"}"#), "thor", "0").unwrap();
-        assert_eq!((s.kind.as_str(), s.address.as_str()), ("sync-link", "sync.link.lora-eu868-dr3"));
+        assert_eq!(
+            (
+                s.kind.as_str(),
+                s.payload_schema.as_str(),
+                s.address.as_str()
+            ),
+            ("patch", "gguf-journal/v1", "gguf.patch.abcdef012345.0")
+        );
+        let s = sniff(
+            &v(r#"{"airtime_us":123.5,"profile":"lora-eu868-dr3"}"#),
+            "thor",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(
+            (s.kind.as_str(), s.address.as_str()),
+            ("sync-link", "sync.link.lora-eu868-dr3")
+        );
     }
 
     #[test]
@@ -464,36 +656,65 @@ mod tests {
     fn schema_override_generic_cell() {
         let s = sniff_override(
             "determinism-cert/2",
-            &v(r#"{"payload":"eyJ0eXBlIjoi","payloadType":"application/vnd.in-toto+json","signatures":[]}"#),
+            &v(
+                r#"{"payload":"eyJ0eXBlIjoi","payloadType":"application/vnd.in-toto+json","signatures":[]}"#,
+            ),
             "7eae9abb3ca34c1e8a90fc2c3f961e20e6b1f40a4b818df5407faab53b1b2801",
         );
         assert_eq!(
-            (s.kind.as_str(), s.payload_schema.as_str(), s.address.as_str()),
+            (
+                s.kind.as_str(),
+                s.payload_schema.as_str(),
+                s.address.as_str()
+            ),
             ("certificate", "determinism-cert/2", "artifact.7eae9abb3ca3")
         );
         let s = sniff_override(
             "deploy-manifest/v1",
-            &v(r#"{"lane":"x","board":"thor","model":{"file_sha256":"aabbccddeeff00112233aabbccddeeff00112233aabbccddeeff00112233aabbccdd"}}"#),
+            &v(
+                r#"{"lane":"x","board":"thor","model":{"file_sha256":"aabbccddeeff00112233aabbccddeeff00112233aabbccddeeff00112233aabbccdd"}}"#,
+            ),
             "0",
         );
-        assert_eq!((s.kind.as_str(), s.address.as_str()), ("manifest", "artifact.aabbccddeeff"));
+        assert_eq!(
+            (s.kind.as_str(), s.address.as_str()),
+            ("manifest", "artifact.aabbccddeeff")
+        );
         // strict default: without an explicit tag the sniffer still refuses
-        assert!(sniff(&v(r#"{"payload":"x","payloadType":"y","signatures":[]}"#), "thor", "0").is_err());
+        assert!(sniff(
+            &v(r#"{"payload":"x","payloadType":"y","signatures":[]}"#),
+            "thor",
+            "0"
+        )
+        .is_err());
     }
 
     #[test]
     fn measurement_persists_cell_kind_and_command_argv() {
         // Friction #3/#6: cell kind and exact argv must ride the tape record.
         let env = envelope(
-            "gguf.diff.a.b", "diff", "weight-diff/v1", "ab",
-            &v(r#"{"schema":"weight-diff/v1"}"#), 0,
-            &["weight-diff".into(), "--json".into()], "load=1", "thor", "1.0", &[], "push",
+            "gguf.diff.a.b",
+            "diff",
+            "weight-diff/v1",
+            "ab",
+            &v(r#"{"schema":"weight-diff/v1"}"#),
+            0,
+            &["weight-diff".into(), "--json".into()],
+            "load=1",
+            "thor",
+            "1.0",
+            &[],
+            "push",
         );
-        let env = set_field(&env, "command_argv", Value::Arr(vec![
-            Value::Str("weight-diff".into()),
-            Value::Str("--json".into()),
-            Value::Str("two files with spaces.gguf".into()),
-        ]));
+        let env = set_field(
+            &env,
+            "command_argv",
+            Value::Arr(vec![
+                Value::Str("weight-diff".into()),
+                Value::Str("--json".into()),
+                Value::Str("two files with spaces.gguf".into()),
+            ]),
+        );
         let m = measurement(&env, ("payload", &v("{}")));
         assert_eq!(m.get("kind").and_then(|x| x.as_str()), Some("fleet-cell")); // discriminator unchanged
         assert_eq!(m.get("cell_kind").and_then(|x| x.as_str()), Some("diff"));
@@ -516,11 +737,24 @@ mod tests {
         // No command_argv on the envelope (0.1-era caller, e.g. expert-forge):
         // command_argv mirrors the exact array the envelope already carries.
         let env = envelope(
-            "artifact.abc", "artifact", "expert-forge/v1", "ab", &v("{}"), 0,
-            &["expert-forge".into(), "scan".into(), "--json".into()], "b", "thor", "1.0", &[], "ef",
+            "artifact.abc",
+            "artifact",
+            "expert-forge/v1",
+            "ab",
+            &v("{}"),
+            0,
+            &["expert-forge".into(), "scan".into(), "--json".into()],
+            "b",
+            "thor",
+            "1.0",
+            &[],
+            "ef",
         );
         let m = measurement(&env, ("payload", &v("{}")));
-        assert_eq!(m.get("cell_kind").and_then(|x| x.as_str()), Some("artifact"));
+        assert_eq!(
+            m.get("cell_kind").and_then(|x| x.as_str()),
+            Some("artifact")
+        );
         assert_eq!(m.get("command_argv"), m.get("command"));
     }
 
@@ -531,7 +765,10 @@ mod tests {
         assert_eq!(persisted_cell_kind(&m), None);
         assert_eq!(kind_from_schema("weight-diff/v1"), Some("diff"));
         assert_eq!(kind_from_schema("box-state/v1"), Some("measurement"));
-        assert_eq!(kind_from_schema("box-state/energy-lines"), Some("energy-run"));
+        assert_eq!(
+            kind_from_schema("box-state/energy-lines"),
+            Some("energy-run")
+        );
         assert_eq!(kind_from_schema("gguf-inspect/v1"), Some("inspect"));
         assert_eq!(kind_from_schema("bogus/v9"), None);
     }
@@ -544,19 +781,50 @@ mod tests {
 
     #[test]
     fn uma_guard_evidence_cert() {
-        let s = sniff(&v(r#"{"schema":"uma-guard/v1","unix_ts":1798673477.274}"#), "thor", "0").unwrap();
+        let s = sniff(
+            &v(r#"{"schema":"uma-guard/v1","unix_ts":1798673477.274}"#),
+            "thor",
+            "0",
+        )
+        .unwrap();
         assert_eq!(s.address, "box.thor.guard.1798673477");
-        let s = sniff(&v(r#"{"schema":"fleet-evidence/v1","report":"evalue"}"#), "thor", "aabbccddeeff0011").unwrap();
-        assert_eq!((s.kind.as_str(), s.address.as_str()), ("certificate", "evidence.evalue.aabbccddeeff"));
-        let s = sniff(&v(r#"{"schema":"fleet-cert/v1","header_sha256":"36f24e35a1b2eeee"}"#), "thor", "0").unwrap();
+        let s = sniff(
+            &v(r#"{"schema":"fleet-evidence/v1","report":"evalue"}"#),
+            "thor",
+            "aabbccddeeff0011",
+        )
+        .unwrap();
+        assert_eq!(
+            (s.kind.as_str(), s.address.as_str()),
+            ("certificate", "evidence.evalue.aabbccddeeff")
+        );
+        let s = sniff(
+            &v(r#"{"schema":"fleet-cert/v1","header_sha256":"36f24e35a1b2eeee"}"#),
+            "thor",
+            "0",
+        )
+        .unwrap();
         assert_eq!(s.address, "cert.36f24e35a1b2.issue");
     }
 
     #[test]
     fn text_sniffs() {
-        let (_, s) = sniff_text("CERT tensor=x kind=q4 blocks=2 sha256=ab\nRESULT ok\n", "thor", "ffeeddccbbaa0011").unwrap();
-        assert_eq!((s.kind.as_str(), s.payload_schema.as_str()), ("certificate", "fleet-cert/lines"));
-        let (_, s) = sniff_text("RESULT cmd=[\"/bin/true\"] exit=Some(0) wall_s=0.003\n", "thor", "ffeeddccbbaa0011").unwrap();
+        let (_, s) = sniff_text(
+            "CERT tensor=x kind=q4 blocks=2 sha256=ab\nRESULT ok\n",
+            "thor",
+            "ffeeddccbbaa0011",
+        )
+        .unwrap();
+        assert_eq!(
+            (s.kind.as_str(), s.payload_schema.as_str()),
+            ("certificate", "fleet-cert/lines")
+        );
+        let (_, s) = sniff_text(
+            "RESULT cmd=[\"/bin/true\"] exit=Some(0) wall_s=0.003\n",
+            "thor",
+            "ffeeddccbbaa0011",
+        )
+        .unwrap();
         assert_eq!(s.kind, "energy-run");
         assert!(sniff_text("hello world", "thor", "0").is_err());
     }
@@ -564,31 +832,72 @@ mod tests {
     #[test]
     fn edge_shape_frozen_fields() {
         let cell = envelope(
-            "gguf.diff.a.b", "diff", "weight-diff/v1", &sha256_hex(b"x"),
+            "gguf.diff.a.b",
+            "diff",
+            "weight-diff/v1",
+            &sha256_hex(b"x"),
             &v(r#"{"schema":"weight-diff/v1","summary":{"tensors_total":148}}"#),
-            0, &["weight-diff".into()], "load=1.0", "thor", "1798673477.274", &[], "push",
+            0,
+            &["weight-diff".into()],
+            "load=1.0",
+            "thor",
+            "1798673477.274",
+            &[],
+            "push",
         );
         let e = edge(&cell, Some(3));
         let keys: Vec<&str> = match &e {
             Value::Obj(m) => m.iter().map(|(k, _)| k.as_str()).collect(),
             _ => unreachable!(),
         };
-        for k in ["v", "cell", "ts", "before", "after", "delta", "imbalance", "provenance", "chain", "seq"] {
+        for k in [
+            "v",
+            "cell",
+            "ts",
+            "before",
+            "after",
+            "delta",
+            "imbalance",
+            "provenance",
+            "chain",
+            "seq",
+        ] {
             assert!(keys.contains(&k), "missing {}", k);
         }
         assert_eq!(e.get("v").unwrap().as_u64(), Some(1));
         // provenance = sha256(canonical([payload])) over the payload — recompute independently
-        let want = sha256_hex(Value::Arr(vec![cell.get("payload").unwrap().clone()]).canonical().as_bytes());
+        let want = sha256_hex(
+            Value::Arr(vec![cell.get("payload").unwrap().clone()])
+                .canonical()
+                .as_bytes(),
+        );
         assert_eq!(e.get("provenance").unwrap().as_str().unwrap().len(), 64);
         assert_eq!(e.get("provenance").unwrap().as_str().unwrap(), &want);
     }
 
     #[test]
     fn envelope_schema_first() {
-        let cell = envelope("box.thor.state", "measurement", "box-state/v1", "ab", &Value::Null, 0, &[], "b", "thor", "1.0", &[], "push");
+        let cell = envelope(
+            "box.thor.state",
+            "measurement",
+            "box-state/v1",
+            "ab",
+            &Value::Null,
+            0,
+            &[],
+            "b",
+            "thor",
+            "1.0",
+            &[],
+            "push",
+        );
         let c = cell.canonical();
         assert!(c.starts_with("{\"box\":"), "{}", &c[..20.min(c.len())]); // canonical sorts; pretty keeps order
         let p = cell.pretty();
-        assert!(p.starts_with("{\n  \"schema\": \"quilt-cell/v1\""), "{}", &p[..40.min(p.len())]);
+        assert!(
+            p.starts_with("{\n  \"schema\": \"quilt-cell/v1\""),
+            "{}",
+            &p[..40.min(p.len())]
+        );
     }
 }

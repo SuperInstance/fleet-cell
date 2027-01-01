@@ -32,6 +32,9 @@ USAGE:
                       # stderr) and emits a generic artifact.* cell. Without
                       # --schema unknown schemas still exit 2.
     fleet-cell verify --tape PATH [--json]      # re-walk chain, pinpoint first break
+    fleet-cell schemas [--json]                 # list the 0.3 registry: every
+                      # schema accepted WITHOUT --schema, its exact top-level
+                      # key set, cell kind, and survey provenance
     fleet-cell edge --cell CELL.json            # wire edge v1 projection (compat §1)
     fleet-cell --version | --help
 
@@ -42,6 +45,7 @@ fn main() -> ExitCode {
     let code = match args.first().map(|s| s.as_str()) {
         Some("ingest") => cmd_ingest(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
+        Some("schemas") => cmd_schemas(&args[1..]),
         Some("edge") => cmd_edge(&args[1..]),
         Some("--help") | Some("-h") | None => {
             println!("{}", USAGE);
@@ -82,7 +86,9 @@ fn parse_ingest(args: &[String]) -> Result<IngestOpts, String> {
     let mut i = 0usize;
     let getv = |idx: &mut usize, k: &str| -> Result<String, String> {
         *idx += 1;
-        args.get(*idx).cloned().ok_or_else(|| format!("missing value for {}", k))
+        args.get(*idx)
+            .cloned()
+            .ok_or_else(|| format!("missing value for {}", k))
     };
     while i < args.len() {
         let a = args[i].as_str();
@@ -100,7 +106,13 @@ fn parse_ingest(args: &[String]) -> Result<IngestOpts, String> {
                 let raw = getv(&mut i, "--command-argv")?;
                 o.command_argv = Some(parse_argv_json(&raw)?);
             }
-            "--exit" => o.exit = Some(getv(&mut i, "--exit")?.parse().map_err(|_| "--exit needs a number".to_string())?),
+            "--exit" => {
+                o.exit = Some(
+                    getv(&mut i, "--exit")?
+                        .parse()
+                        .map_err(|_| "--exit needs a number".to_string())?,
+                )
+            }
             "--no-box" => o.no_box = true,
             "--emit-edge" => o.emit_edge = true,
             "--dry-run" => o.dry_run = true,
@@ -144,7 +156,11 @@ fn cmd_ingest(args: &[String]) -> i32 {
     }
     // payload_sha256 = sha256 over the ORIGINAL bytes (README "Canonicalization").
     let raw_sha = sha256_hex(&raw);
-    let machine = o.machine.as_deref().map(cell::slug).unwrap_or_else(cell::hostname);
+    let machine = o
+        .machine
+        .as_deref()
+        .map(cell::slug)
+        .unwrap_or_else(cell::hostname);
     let text = String::from_utf8_lossy(&raw).to_string();
     let head = text.trim_start().chars().next().unwrap_or(' ');
 
@@ -211,18 +227,36 @@ fn cmd_ingest(args: &[String]) -> i32 {
     let command: Vec<String> = match (&o.command_argv, &o.command) {
         (Some(a), _) => a.clone(),
         (None, Some(c)) => c.split_whitespace().map(|w| w.to_string()).collect(),
-        (None, None) => vec!["fleet-cell".into(), "ingest".into(), o.file.clone().unwrap_or_else(|| "<stdin>".into())],
+        (None, None) => vec![
+            "fleet-cell".into(),
+            "ingest".into(),
+            o.file.clone().unwrap_or_else(|| "<stdin>".into()),
+        ],
     };
     let exit_code = o.exit.unwrap_or(0);
     let box_label = resolve_box(&o);
     let (_ts_f, ts_token) = cell::now_ts();
     let mut env = cell::envelope(
-        &address, &sniffed.kind, &sniffed.payload_schema, &raw_sha, &payload,
-        exit_code, &command, &box_label, &machine, &ts_token, &sniffed.trace, "push",
+        &address,
+        &sniffed.kind,
+        &sniffed.payload_schema,
+        &raw_sha,
+        &payload,
+        exit_code,
+        &command,
+        &box_label,
+        &machine,
+        &ts_token,
+        &sniffed.trace,
+        "push",
     );
     // 0.2.0: canonical exact argv on the envelope (additive key); measurement
     // copies it into the tape record.
-    env = cell::set_field(&env, "command_argv", Value::Arr(command.iter().map(|c| Value::Str(c.clone())).collect()));
+    env = cell::set_field(
+        &env,
+        "command_argv",
+        Value::Arr(command.iter().map(|c| Value::Str(c.clone())).collect()),
+    );
 
     // Tape append (measurement side, design §2.2). Payload embedded iff its
     // canonical form is <= 64 KiB and no --artifact was requested; otherwise the
@@ -234,7 +268,10 @@ fn cmd_ingest(args: &[String]) -> i32 {
         let (pk, pv) = if o.dry_run {
             ("payload".to_string(), payload.clone())
         } else if canon.len() > EMBED_MAX || o.artifact.is_some() {
-            let ap = o.artifact.clone().unwrap_or_else(|| default_artifact_path(tp, &address, &raw_sha));
+            let ap = o
+                .artifact
+                .clone()
+                .unwrap_or_else(|| default_artifact_path(tp, &address, &raw_sha));
             if let Err(e) = write_artifact(&ap, &payload) {
                 eprintln!("RESULT error=io_write path={} detail={}", ap.display(), e);
                 return 2;
@@ -253,23 +290,53 @@ fn cmd_ingest(args: &[String]) -> i32 {
             }
             match tape::append_record(tp, ts_token.clone(), &m) {
                 Ok((rec, lineno)) => {
-                    let h = rec.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let h = rec
+                        .get("sha256")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let seq = rec.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let prev = rec.get("prev_hash").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    env = cell::set_field(&env, "tape", Value::obj(vec![
-                        ("path", Value::Str(tp.display().to_string())),
-                        ("seq", Value::num_u(seq)),
-                        ("line", Value::num_u(lineno as u64)),
-                        ("record_sha256", Value::Str(h.clone())),
-                        ("prev_hash", Value::Str(prev)),
-                    ]));
+                    let prev = rec
+                        .get("prev_hash")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    env = cell::set_field(
+                        &env,
+                        "tape",
+                        Value::obj(vec![
+                            ("path", Value::Str(tp.display().to_string())),
+                            ("seq", Value::num_u(seq)),
+                            ("line", Value::num_u(lineno as u64)),
+                            ("record_sha256", Value::Str(h.clone())),
+                            ("prev_hash", Value::Str(prev)),
+                        ]),
+                    );
                     // provenance caller cites the tape locus (design §2.3)
-                    let caller = format!("fleet-cell@{}#seq={}:{}", file_name(tp), seq, &h[..usize::min(12, h.len())]);
-                    env = cell::set_field(&env, "provenance", Value::obj(vec![
-                        ("origin", Value::Str("push".into())),
-                        ("caller", Value::Str(caller)),
-                        ("trace", Value::Arr(sniffed.trace.iter().map(|t| Value::Str(t.clone())).collect())),
-                    ]));
+                    let caller = format!(
+                        "fleet-cell@{}#seq={}:{}",
+                        file_name(tp),
+                        seq,
+                        &h[..usize::min(12, h.len())]
+                    );
+                    env = cell::set_field(
+                        &env,
+                        "provenance",
+                        Value::obj(vec![
+                            ("origin", Value::Str("push".into())),
+                            ("caller", Value::Str(caller)),
+                            (
+                                "trace",
+                                Value::Arr(
+                                    sniffed
+                                        .trace
+                                        .iter()
+                                        .map(|t| Value::Str(t.clone()))
+                                        .collect(),
+                                ),
+                            ),
+                        ]),
+                    );
                     edge_seq = Some(seq);
                     tape_note = format!("{} seq={} record_sha256={}", tp.display(), seq, h);
                 }
@@ -281,9 +348,16 @@ fn cmd_ingest(args: &[String]) -> i32 {
         }
     }
 
-    let edge_json = if o.emit_edge { Some(cell::edge(&env, edge_seq).canonical()) } else { None };
+    let edge_json = if o.emit_edge {
+        Some(cell::edge(&env, edge_seq).canonical())
+    } else {
+        None
+    };
 
-    println!("RESULT cell={} kind={} payload_schema={} payload_sha256={}", address, sniffed.kind, sniffed.payload_schema, raw_sha);
+    println!(
+        "RESULT cell={} kind={} payload_schema={} payload_sha256={}",
+        address, sniffed.kind, sniffed.payload_schema, raw_sha
+    );
     println!("RESULT tape={}", tape_note);
     println!("{}", env.pretty());
     if let Some(e) = edge_json {
@@ -301,7 +375,12 @@ fn resolve_box(o: &IngestOpts) -> String {
         return "box-state-unavailable".to_string();
     }
     // default on when box-state is present (design §3.2)
-    for cand in ["box-state".to_string(), std::env::var("HOME").map(|h| format!("{}/fleet-handoff/bin/box-state", h)).unwrap_or_default()] {
+    for cand in [
+        "box-state".to_string(),
+        std::env::var("HOME")
+            .map(|h| format!("{}/fleet-handoff/bin/box-state", h))
+            .unwrap_or_default(),
+    ] {
         if cand.is_empty() {
             continue;
         }
@@ -317,7 +396,11 @@ fn resolve_box(o: &IngestOpts) -> String {
 
 fn default_artifact_path(tp: &Path, addr: &str, sha: &str) -> PathBuf {
     let dir = tp.parent().unwrap_or(Path::new(".")).join("artifacts");
-    let name = format!("{}-{}.json", cell::slug(addr), &sha[..usize::min(12, sha.len())]);
+    let name = format!(
+        "{}-{}.json",
+        cell::slug(addr),
+        &sha[..usize::min(12, sha.len())]
+    );
     dir.join(name)
 }
 
@@ -337,7 +420,9 @@ fn rel_to_tape(tp: &Path, ap: &Path) -> String {
 }
 
 fn file_name(p: &Path) -> String {
-    p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+    p.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.display().to_string())
 }
 
 /// Parse a JSON array of strings into argv (friction #6). Anything else —
@@ -349,12 +434,81 @@ fn parse_argv_json(raw: &str) -> Result<Vec<String>, String> {
             .enumerate()
             .map(|(k, it)| match it {
                 Value::Str(s) => Ok(s.clone()),
-                other => Err(format!("--command-argv[{}]: expected a string, got {:?}", k, other)),
+                other => Err(format!(
+                    "--command-argv[{}]: expected a string, got {:?}",
+                    k, other
+                )),
             })
             .collect(),
-        Ok(other) => Err(format!("--command-argv must be a JSON array of strings, got {:?}", other)),
+        Ok(other) => Err(format!(
+            "--command-argv must be a JSON array of strings, got {:?}",
+            other
+        )),
         Err(e) => Err(format!("--command-argv is not valid JSON: {}", e)),
     }
+}
+
+/// 0.3.0: list the extensible schema registry — every payload schema the
+/// sniffer accepts WITHOUT `--schema` (tag + exact top-level key set + cell
+/// kind + survey provenance), plus the 0.1-era bespoke tags for completeness.
+fn cmd_schemas(args: &[String]) -> i32 {
+    let mut json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json = true,
+            a if !a.starts_with('-') => {
+                eprintln!("RESULT error=usage detail=schemas takes only --json");
+                return 2;
+            }
+            a => {
+                eprintln!("RESULT error=unknown_flag flag={}", a);
+                return 2;
+            }
+        }
+    }
+    let reg = fleet_cell::registry::REGISTRY;
+    if json {
+        let entries: Vec<Value> = reg
+            .iter()
+            .map(|e| {
+                Value::obj(vec![
+                    ("schema", Value::Str(e.tag.into())),
+                    (
+                        "key_set",
+                        Value::Arr(e.keys.iter().map(|k| Value::Str(k.to_string())).collect()),
+                    ),
+                    ("kind", Value::Str(e.kind.into())),
+                    ("provenance", Value::Str(e.provenance.into())),
+                ])
+            })
+            .collect();
+        let out = Value::obj(vec![
+            ("schema", Value::Str("fleet-cell-schemas/v1".into())),
+            ("crate_version", Value::Str(fleet_cell::VERSION.into())),
+            ("match_rule", Value::Str("exact top-level key-set match (order-insensitive) + schema string match; anything else keeps the generic artifact path".into())),
+            ("entries", Value::Arr(entries)),
+        ]);
+        println!("{}", out.pretty());
+        return 0;
+    }
+    println!(
+        "RESULT registry=fleet-cell-schemas/v1 entries={} rule=exact-key-set",
+        reg.len()
+    );
+    println!("KNOWN SCHEMAS (ingest types these WITHOUT --schema; recognized only on tag + exact top-level key set):");
+    for e in reg {
+        println!("  {} kind={} keys=[{}]", e.tag, e.kind, e.keys.join(","));
+        println!("      provenance: {}", e.provenance);
+    }
+    println!("LEGACY BESPOKE TAGS (0.1-era sniffer, matched by tag with per-schema derivation):");
+    println!("  box-state/v1 kind=measurement|energy-run  weight-diff/v1 kind=diff");
+    println!("  gguf-inspect/v1 kind=inspect              nvfp4-codec/v1 kind=codec-cert");
+    println!("  uma-guard/v1 kind=measurement             fleet-evidence/v1 kind=certificate");
+    println!("  fleet-cert/v1 kind=certificate            (+fleet-cert/lines, box-state/energy-lines text sniffs)");
+    println!("  untagged: gguf-journal/v1 kind=patch      csfl reports kind=sync-link");
+    println!("UNKNOWN schemas keep 0.2.x behavior: exit 2 without --schema; with --schema the WARN schema_override");
+    println!("generic artifact cell. Historical generic-wrapped tape cells (cell_kind=artifact) remain valid.");
+    0
 }
 
 fn cmd_verify(args: &[String]) -> i32 {
@@ -363,10 +517,16 @@ fn cmd_verify(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--tape" => { tp = args.get(i + 1).map(PathBuf::from); i += 1; }
+            "--tape" => {
+                tp = args.get(i + 1).map(PathBuf::from);
+                i += 1;
+            }
             "--json" => json = true,
             a if !a.starts_with('-') => tp = Some(PathBuf::from(a)),
-            a => { eprintln!("RESULT error=unknown_flag flag={}", a); return 2; }
+            a => {
+                eprintln!("RESULT error=unknown_flag flag={}", a);
+                return 2;
+            }
         }
         i += 1;
     }
@@ -382,11 +542,23 @@ fn cmd_verify(args: &[String]) -> i32 {
         }
     };
     if json {
-        let errs: Vec<Value> = r.errors.iter().map(|e| Value::obj(vec![
-            ("line", Value::num_u(e.line as u64)),
-            ("error", Value::Str(e.error.clone())),
-            ("detail", e.detail.as_ref().map(|d| Value::Str(d.clone())).unwrap_or(Value::Null)),
-        ])).collect();
+        let errs: Vec<Value> = r
+            .errors
+            .iter()
+            .map(|e| {
+                Value::obj(vec![
+                    ("line", Value::num_u(e.line as u64)),
+                    ("error", Value::Str(e.error.clone())),
+                    (
+                        "detail",
+                        e.detail
+                            .as_ref()
+                            .map(|d| Value::Str(d.clone()))
+                            .unwrap_or(Value::Null),
+                    ),
+                ])
+            })
+            .collect();
         let out = Value::obj(vec![
             ("schema", Value::Str("fleet-cell-verify/v1".into())),
             ("tape", Value::Str(tp.display().to_string())),
@@ -398,19 +570,42 @@ fn cmd_verify(args: &[String]) -> i32 {
         println!("{}", out.pretty());
     } else {
         println!("RESULT tape={}", tp.display());
-        println!("RESULT records={} verified={} head_hash={}", r.records, yes_no(r.verified), r.head_hash);
+        println!(
+            "RESULT records={} verified={} head_hash={}",
+            r.records,
+            yes_no(r.verified),
+            r.head_hash
+        );
         if let Some(first) = r.errors.first() {
-            println!("RESULT first_broken=line:{} {} {}", first.line, first.error, first.detail.clone().unwrap_or_default());
+            println!(
+                "RESULT first_broken=line:{} {} {}",
+                first.line,
+                first.error,
+                first.detail.clone().unwrap_or_default()
+            );
         }
         for e in &r.errors {
-            println!("ERROR line={} {} {}", e.line, e.error, e.detail.clone().unwrap_or_default());
+            println!(
+                "ERROR line={} {} {}",
+                e.line,
+                e.error,
+                e.detail.clone().unwrap_or_default()
+            );
         }
     }
-    if r.verified { 0 } else { 1 }
+    if r.verified {
+        0
+    } else {
+        1
+    }
 }
 
 fn yes_no(b: bool) -> &'static str {
-    if b { "YES" } else { "NO" }
+    if b {
+        "YES"
+    } else {
+        "NO"
+    }
 }
 
 fn cmd_edge(args: &[String]) -> i32 {
@@ -418,9 +613,15 @@ fn cmd_edge(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--cell" => { cp = args.get(i + 1).map(PathBuf::from); i += 1; }
+            "--cell" => {
+                cp = args.get(i + 1).map(PathBuf::from);
+                i += 1;
+            }
             a if !a.starts_with('-') => cp = Some(PathBuf::from(a)),
-            a => { eprintln!("RESULT error=unknown_flag flag={}", a); return 2; }
+            a => {
+                eprintln!("RESULT error=unknown_flag flag={}", a);
+                return 2;
+            }
         }
         i += 1;
     }
@@ -443,12 +644,21 @@ fn cmd_edge(args: &[String]) -> i32 {
         }
     };
     if v.get("schema").and_then(|s| s.as_str()) != Some("quilt-cell/v1") {
-        eprintln!("RESULT error=not_a_cell_file expected=quilt-cell/v1 got={}", v.get("schema").and_then(|s| s.as_str()).unwrap_or("(none)"));
+        eprintln!(
+            "RESULT error=not_a_cell_file expected=quilt-cell/v1 got={}",
+            v.get("schema").and_then(|s| s.as_str()).unwrap_or("(none)")
+        );
         return 2;
     }
-    let seq = v.get("tape").and_then(|t| t.get("seq")).and_then(|s| s.as_u64());
+    let seq = v
+        .get("tape")
+        .and_then(|t| t.get("seq"))
+        .and_then(|s| s.as_u64());
     let e = cell::edge(&v, seq);
-    println!("RESULT edge_for={}", v.get("cell").and_then(|c| c.as_str()).unwrap_or("?"));
+    println!(
+        "RESULT edge_for={}",
+        v.get("cell").and_then(|c| c.as_str()).unwrap_or("?")
+    );
     println!("{}", e.pretty());
     0
 }

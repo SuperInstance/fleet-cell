@@ -21,7 +21,12 @@ fn hash_fields(rec: &Value) -> Option<Value> {
     for k in ["seq", "ts", "measurement", "prev_hash"] {
         pairs.push((k, rec.get(k)?));
     }
-    Some(Value::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v.clone())).collect()))
+    Some(Value::Obj(
+        pairs
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    ))
 }
 
 /// sha256 of the canonical JSON of {seq, ts, measurement, prev_hash}.
@@ -47,7 +52,11 @@ pub fn iter_records(path: &Path) -> Result<Vec<Line>, String> {
             continue;
         }
         let rec = Value::parse(t).map_err(|e| format!("line {}: bad JSON: {}", i + 1, e))?;
-        out.push(Line { lineno: i + 1, rec, raw: t.to_string() });
+        out.push(Line {
+            lineno: i + 1,
+            rec,
+            raw: t.to_string(),
+        });
     }
     Ok(out)
 }
@@ -64,7 +73,8 @@ pub fn read_last(path: &Path) -> Result<Option<Value>, String> {
     }
     // Read the tail and keep the last non-empty line.
     let back = std::cmp::min(size, 256 * 1024);
-    f.seek(SeekFrom::End(-(back as i64))).map_err(|e| e.to_string())?;
+    f.seek(SeekFrom::End(-(back as i64)))
+        .map_err(|e| e.to_string())?;
     let mut tail = Vec::new();
     f.read_to_end(&mut tail).map_err(|e| e.to_string())?;
     let s = String::from_utf8_lossy(&tail);
@@ -86,12 +96,22 @@ pub fn read_last(path: &Path) -> Result<Option<Value>, String> {
 
 /// Append one measurement to the tape, chain-style. Returns the full record
 /// (with `sha256`) and its line number.
-pub fn append_record(path: &Path, ts_token: String, measurement: &Value) -> Result<(Value, usize), String> {
+pub fn append_record(
+    path: &Path,
+    ts_token: String,
+    measurement: &Value,
+) -> Result<(Value, usize), String> {
     let last = read_last(path)?;
     let (seq, prev_hash) = match &last {
         Some(l) => {
-            let seq = l.get("seq").and_then(|v| v.as_u64()).ok_or("last record missing numeric seq")?;
-            let ph = l.get("sha256").and_then(|v| v.as_str()).ok_or("last record missing sha256")?;
+            let seq = l
+                .get("seq")
+                .and_then(|v| v.as_u64())
+                .ok_or("last record missing numeric seq")?;
+            let ph = l
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .ok_or("last record missing sha256")?;
             (seq + 1, ph.to_string())
         }
         None => (0u64, GENESIS.to_string()),
@@ -117,7 +137,11 @@ pub fn append_record(path: &Path, ts_token: String, measurement: &Value) -> Resu
         }
     }
     let line = rec.canonical();
-    let mut f = OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
     f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
     f.write_all(b"\n").map_err(|e| e.to_string())?;
     Ok((rec, lineno))
@@ -156,7 +180,13 @@ pub fn verify_tape(path: &Path) -> Result<VerifyResult, String> {
             errors.push(TapeError {
                 line: l.lineno,
                 error: "missing fields".into(),
-                detail: Some(missing.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",")),
+                detail: Some(
+                    missing
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
             });
             // verify_tape.py `continue`s; prev_hash stays as-is for the next link.
             continue;
@@ -171,7 +201,11 @@ pub fn verify_tape(path: &Path) -> Result<VerifyResult, String> {
             }
             expected_seq = got + 1;
         } else {
-            errors.push(TapeError { line: l.lineno, error: "non-numeric seq".into(), detail: None });
+            errors.push(TapeError {
+                line: l.lineno,
+                error: "non-numeric seq".into(),
+                detail: None,
+            });
         }
         if let Some(got) = l.rec.get("prev_hash").and_then(|v| v.as_str()) {
             if got != prev_hash {
@@ -183,15 +217,28 @@ pub fn verify_tape(path: &Path) -> Result<VerifyResult, String> {
             }
         }
         let want = record_hash(&l.rec);
-        let got = l.rec.get("sha256").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let got = l
+            .rec
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         if want != got {
             errors.push(TapeError {
                 line: l.lineno,
                 error: "hash mismatch".into(),
-                detail: Some(format!("expected {} got {}", want.unwrap_or_default(), got.unwrap_or_default())),
+                detail: Some(format!(
+                    "expected {} got {}",
+                    want.unwrap_or_default(),
+                    got.unwrap_or_default()
+                )),
             });
         }
-        prev_hash = l.rec.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        prev_hash = l
+            .rec
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
     }
     Ok(VerifyResult {
         records: lines.len(),
@@ -237,9 +284,16 @@ mod tests {
         let m2 = Value::obj(vec![("kind", Value::Str("y".into()))]);
         let (r1, _) = append_record(&p, ts_token(), &m2).unwrap();
         assert_eq!(r1.get("seq").unwrap().as_u64(), Some(1));
-        assert_eq!(r1.get("prev_hash").unwrap().as_str(), r0.get("sha256").unwrap().as_str());
+        assert_eq!(
+            r1.get("prev_hash").unwrap().as_str(),
+            r0.get("sha256").unwrap().as_str()
+        );
         let v = verify_tape(&p).unwrap();
-        assert!(v.verified, "errors: {:?}", v.errors.iter().map(|e| &e.error).collect::<Vec<_>>());
+        assert!(
+            v.verified,
+            "errors: {:?}",
+            v.errors.iter().map(|e| &e.error).collect::<Vec<_>>()
+        );
         assert_eq!(v.records, 2);
         assert_eq!(v.head_hash, r1.get("sha256").unwrap().as_str().unwrap());
         let _ = fs::remove_file(&p);
@@ -260,7 +314,12 @@ mod tests {
     fn tamper_caught_at_exact_line() {
         let p = tmp("tamper.jsonl");
         for k in ["a", "b", "c"] {
-            append_record(&p, ts_token(), &Value::obj(vec![("kind", Value::Str(k.into()))])).unwrap();
+            append_record(
+                &p,
+                ts_token(),
+                &Value::obj(vec![("kind", Value::Str(k.into()))]),
+            )
+            .unwrap();
         }
         let s = fs::read_to_string(&p).unwrap();
         let mut lines: Vec<String> = s.lines().map(|l| l.to_string()).collect();
@@ -268,7 +327,11 @@ mod tests {
         // matches (hash mismatch) AND line 3's prev_hash link breaks (broken chain),
         // exactly like verify_tape.py would report.
         let idx = lines[1].find("\"sha256\":\"").unwrap() + 10;
-        let ch = if lines[1].as_bytes()[idx] == b'a' { 'b' } else { 'a' };
+        let ch = if lines[1].as_bytes()[idx] == b'a' {
+            'b'
+        } else {
+            'a'
+        };
         lines[1].replace_range(idx..idx + 1, ch.encode_utf8(&mut [0u8; 4]));
         fs::write(&p, lines.join("\n") + "\n").unwrap();
         let v = verify_tape(&p).unwrap();
@@ -276,7 +339,10 @@ mod tests {
         assert_eq!(v.errors[0].line, 2);
         assert_eq!(v.errors[0].error, "hash mismatch");
         // and the NEXT link is broken too (chain effect)
-        assert!(v.errors.iter().any(|e| e.line == 3 && e.error == "broken chain"));
+        assert!(v
+            .errors
+            .iter()
+            .any(|e| e.line == 3 && e.error == "broken chain"));
         let _ = fs::remove_file(&p);
     }
 
@@ -284,9 +350,19 @@ mod tests {
     fn verifies_real_python_tapes() {
         // Byte-parity proof: tapes written by tape.py must verify here.
         for name in ["xhw-tape.jsonl", "unoq-tape.jsonl"] {
-            let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+            let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
             let v = verify_tape(&p).unwrap_or_else(|e| panic!("{}: {}", name, e));
-            assert!(v.verified, "{} errors: {:?}", name, v.errors.iter().map(|e| (&e.line, &e.error)).collect::<Vec<_>>());
+            assert!(
+                v.verified,
+                "{} errors: {:?}",
+                name,
+                v.errors
+                    .iter()
+                    .map(|e| (&e.line, &e.error))
+                    .collect::<Vec<_>>()
+            );
             assert!(v.records > 0);
         }
     }
@@ -294,13 +370,17 @@ mod tests {
     #[test]
     fn catches_real_tampered_fixture() {
         let good = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unoq-tape.jsonl");
-        let bad = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unoq-tape-tampered.jsonl");
+        let bad = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/unoq-tape-tampered.jsonl");
         let v = verify_tape(&bad).unwrap();
         assert!(!v.verified, "tampered fixture must fail");
         let g = verify_tape(&good).unwrap();
         // the first divergence line is where the fixture was altered
         let first = &v.errors[0];
-        assert!(first.line >= 1 && first.line <= g.records as usize);
-        assert!(matches!(first.error.as_str(), "hash mismatch" | "broken chain" | "missing fields" | "seq out of order"));
+        assert!(first.line >= 1 && first.line <= g.records);
+        assert!(matches!(
+            first.error.as_str(),
+            "hash mismatch" | "broken chain" | "missing fields" | "seq out of order"
+        ));
     }
 }

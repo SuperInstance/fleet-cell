@@ -1,3 +1,57 @@
+## 0.3.0 — 2026-12-31
+
+### Added: extensible schema registry — the de-facto fleet payload schemas
+### (qb4-modular-harmony §3 Rank 1). Strictly additive; zero behavior change
+### for anything the table does not match exactly.
+
+- **The problem it closes**: every lane-lifecycle completion cell ingested on
+  the fleet-state tape (125+ records) printed
+  `WARN schema_override tag=lane-lifecycle/v1 detail=registry sniffer refused
+  (unknown schema "lane-lifecycle/v1"; top-level keys: ...); emitting generic
+  artifact cell` and landed as a generic `artifact.<sha12>` cell, because the
+  0.1–0.2 sniffer only knew its seven hardcoded /v1 schemas. The same story
+  applied to every other schema lanes actually write.
+- **The table** (`src/registry.rs`, `fleet_cell::registry`): recognition rule
+  is deliberately conservative — the payload's `schema` string must equal the
+  entry tag **and** its top-level key SET must equal the entry key set exactly
+  (order-insensitive; an extra or missing key is not recognized). Seeded with
+  the ten schemas surveyed from the live fleet-state tape on 2026-12-31
+  (159 records): lane-lifecycle/v1, release-claim/v1, ops-action/v1,
+  record-correction/v1, policy-apply/v1, p2-forensics/v1, disk-action/v1,
+  instrument-proof/v1, exp16-prereg/v1, arena-verdict/v1. No schema absent
+  from the tape was invented.
+- **Recognized payloads ingest typed** (cell_kind=lifecycle/claim/action/
+  correction/policy/forensics/proof/prereg/verdict — the §1.2 taxonomy extended
+  by payload convention, not engine forks) with stable content-anchored
+  addresses (lane/task/crate/season/artifact fields where the shape carries
+  them, sha12 payload anchor otherwise). `cell::kind_from_schema` resolves the
+  new tags through the same table (None → Some is additive for 0.2 readers).
+- **Unrecognized stays 0.2.x verbatim**: without `--schema` an unknown schema
+  still exits 2 with the identical `unknown schema ...; top-level keys: ...`
+  text; with `--schema` the identical `WARN schema_override` line still emits
+  the generic `artifact.<sha12>` cell. Variant shapes of a registered tag
+  (extra keys) fall through to that same generic path by design.
+- **New command**: `fleet-cell schemas [--json]` prints the registry — every
+  tag, its exact key set, cell kind, and tape-survey provenance.
+- **On-disk records are unchanged in shape**: the tape chain format was not
+  touched; `cell_kind` simply carries the typed value now. Dual-verified BOTH
+  directions against the pinned 0.2.1 binary (0.3 tapes verify YES under
+  0.2.1`s verifier with byte-identical head hash, and vice versa) and
+  `verify_tape.py` — see `tests/registry.rs`
+  (golden sniff table, conservative-refusal, WARN-format pin, cross-version
+  both directions, migration ingest-every-schema + dual verify).
+- **What this unblocks**: verdict-bind 0.1.0 (its `verdict-bind/v1` payload
+  joins the table the same way once its shape is de-facto) and kv-tier receipt
+  ingest onto the fleet tape; every lane cell lands typed from here on, while
+  the 159 historical generic-wrapped cells stay valid (chain untouched,
+  payload_schema preserved — readers may see cell_kind=artifact next to a
+  registered payload_schema for pre-0.3 records; that is expected).
+- Gates: 60 tests green on 1.74 and stable; clippy --all-targets -D warnings
+  clean on both toolchains; fmt clean on both. The 0.2.1 baseline predates
+  current clippy/fmt behavior; the handful of lint-driven edits it needed
+  (push('x'), range-contains, needless cast/borrow, one allow) are
+  behavior-neutral and pinned by the existing byte-parity KATs.
+
 ## 0.2.1 — 2026-12-30
 
 ### Fixed: float shortest-form TIE digit (tape.py byte-parity bug, quilt case 40)

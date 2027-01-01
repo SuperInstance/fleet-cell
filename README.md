@@ -57,6 +57,42 @@ crates.io and GitHub by the SuperInstance JS reference lib.
 - `fleet-cell edge --cell CELL.json` prints the frozen wire-edge v1 projection
   (`{v, cell, ts, before, after, delta, imbalance, provenance, chain}` + `seq`).
 
+## Schema registry (0.3.0)
+
+`fleet-cell schemas [--json]` lists the registry: the payload schemas that
+ingest **without `--schema`**, each one's exact top-level key set, its cell
+kind, and its provenance. 0.3.0 seeds the ten de-facto schemas surveyed from
+the live fleet-state tape on 2026-12-31 (159 records):
+
+| schema | exact top-level key set | kind | live-tape cells |
+|---|---|---|---|
+| lane-lifecycle/v1 | lane, receipt, recorded_at, schema, status, task_id | lifecycle | 61 (of 125) |
+| release-claim/v1 | checked_at, crate, latest_created_at, max_version, schema, source | claim | 17 (of 25) |
+| ops-action/v1 | lane, receipt, recorded_at, schema, status | action | 2 |
+| record-correction/v1 | lane, receipt, recorded_at, schema, status | correction | 1 |
+| policy-apply/v1 | lane, receipt, recorded_at, schema, status | policy | 1 |
+| p2-forensics/v1 | lane, receipt, recorded_at, schema, status | forensics | 1 |
+| disk-action/v1 | lane, receipt, recorded_at, schema, status | action | 1 |
+| instrument-proof/v1 | artifact, description, receipt, recorded_at, schema, status | proof | 1 |
+| exp16-prereg/v1 | lane, prereg, recorded_at, schema, status, verification_receipt | prereg | 1 |
+| arena-verdict/v1 | author, cell_kind_note, recorded_at, report, required_fixes, schema, season, tape_evidence, task_id, verdict_statement | verdict | 1 |
+
+Recognition is exact-match only (schema string + top-level key SET,
+order-insensitive). Lane-shaped variants (extra keys such as `description`,
+`machine`) and everything else keep the 0.2.x story verbatim: exit 2 without
+`--schema`; the `WARN schema_override` generic `artifact.*` cell with it.
+
+**What changes for lane cells going forward**: canonical-shape
+`lane-lifecycle/v1` cells now ingest typed — `cell_kind=lifecycle` with a
+stable address (`lane.<lane>.<task_id>`) instead of the generic
+`artifact.<sha12>` wrapper, and the `WARN schema_override` line disappears for
+that shape. **Historical generic cells remain valid**: the tape chain format is
+untouched, pre-0.3 records keep `cell_kind=artifact` beside their preserved
+`payload_schema`, and every old tape verifies byte-identically under both
+binaries and `verify_tape.py` (0.2.1 ↔ 0.3.0 dual-verify is a pinned test).
+The registry is the extension point: `verdict-bind/v1` and kv-tier receipt
+schemas join as entries once their shapes are de-facto.
+
 Exit codes: `0` ok, `1` findings, `2` usage/IO error (fleet convention).
 
 ## Tape parity

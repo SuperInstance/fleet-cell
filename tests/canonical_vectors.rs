@@ -353,14 +353,20 @@ fn tie_case40_matches_quilt_vector() {
     let c = &CASES[40];
     assert_eq!(c.want, "[574536394552473.2,-574536394552473.8]");
     assert_eq!(canon(c.input), c.want);
-    assert!(c.conforms, "the round-half-even tie digit must match quilt/tape.py");
+    assert!(
+        c.conforms,
+        "the round-half-even tie digit must match quilt/tape.py"
+    );
 }
 
 #[test]
 fn documented_tally_is_exact() {
     assert_eq!(CASES.len(), 43);
     let hits = CASES.iter().filter(|c| c.conforms).count();
-    assert_eq!(hits, 33, "agreements with quilt main canonical-vectors (43 cases)");
+    assert_eq!(
+        hits, 33,
+        "agreements with quilt main canonical-vectors (43 cases)"
+    );
 }
 
 #[test]
@@ -416,7 +422,16 @@ fn tape_py_byte_parity_holds_on_all_vectors() {
     (&CASES[42], "{\"delta\":{\"after\":2.5,\"before\":null,\"changed\":true,\"magnitude\":1.0},\"seq\":1,\"ts\":3000}"),
     ];
     for (c, want) in py {
-        assert_eq!(&canon(c.input), *want, "tape.py parity broken on vector: {}", c.name);
-        assert_eq!(c.got, *want, "pinned bytes disagree with tape.py: {}", c.name);
+        assert_eq!(
+            &canon(c.input),
+            *want,
+            "tape.py parity broken on vector: {}",
+            c.name
+        );
+        assert_eq!(
+            c.got, *want,
+            "pinned bytes disagree with tape.py: {}",
+            c.name
+        );
     }
 }

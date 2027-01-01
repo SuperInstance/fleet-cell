@@ -112,7 +112,11 @@ impl Value {
                     }
                     escape_json(k, out);
                     out.push(':');
-                    m.iter().find(|(kk, _)| kk == *k).map(|(_, v)| v).unwrap().write_canon(out);
+                    m.iter()
+                        .find(|(kk, _)| kk == *k)
+                        .map(|(_, v)| v)
+                        .unwrap()
+                        .write_canon(out);
                 }
                 out.push('}');
             }
@@ -200,20 +204,28 @@ pub fn py_float(x: f64) -> String {
     let exp: i32 = exps.parse().unwrap_or(0);
     let digits: String = mant.chars().filter(|c| *c != '.').collect();
     let digits = digits.trim_end_matches('0').to_string();
-    let digits = if digits.is_empty() { "0".to_string() } else { digits };
+    let digits = if digits.is_empty() {
+        "0".to_string()
+    } else {
+        digits
+    };
     let decpt: i32 = exp + 1;
     let digits = tie_even_digit(ax, digits, decpt);
     let mut s = String::new();
     if ax == 0.0 {
         s.push_str("0.0");
-    } else if decpt < -3 || decpt > 16 {
+    } else if !(-3..=16).contains(&decpt) {
         s.push_str(&digits[..1]);
         if digits.len() > 1 {
             s.push('.');
             s.push_str(&digits[1..]);
         }
         let e2 = decpt - 1;
-        s.push_str(&format!("e{}{:02}", if e2 < 0 { '-' } else { '+' }, e2.abs()));
+        s.push_str(&format!(
+            "e{}{:02}",
+            if e2 < 0 { '-' } else { '+' },
+            e2.abs()
+        ));
     } else if decpt <= 0 {
         s.push_str("0.");
         s.push_str(&"0".repeat((-decpt) as usize));
@@ -275,7 +287,7 @@ fn tie_even_digit(ax: f64, digits: String, decpt: i32) -> String {
     let mut hits = 0usize;
     let mut pick = String::new();
     for nd in [d - 1, d + 1] {
-        if nd < 0 || nd > 9 {
+        if !(0..=9).contains(&nd) {
             continue;
         }
         let mut cand = digits.clone();
@@ -286,14 +298,21 @@ fn tie_even_digit(ax: f64, digits: String, decpt: i32) -> String {
             pick = cand;
         }
     }
-    if hits == 1 { pick } else { digits } // ambiguous (never observed): keep std
+    if hits == 1 {
+        pick
+    } else {
+        digits
+    } // ambiguous (never observed): keep std
 }
 
 /// Canonical numeric token: pure-integer literals pass through untouched (Python
 /// keeps arbitrary-precision ints verbatim); anything with `.`/`e` re-emits via
 /// Python repr. `-0` collapses to `0` like Python.
 fn write_canon_num(t: &str, out: &mut String) {
-    let is_int = t.bytes().all(|b| b.is_ascii_digit() || b == b'-') && !t.contains('.') && !t.contains('e') && !t.is_empty();
+    let is_int = t.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        && !t.contains('.')
+        && !t.contains('e')
+        && !t.is_empty();
     if is_int {
         if t == "-0" {
             out.push('0');
@@ -328,7 +347,11 @@ pub fn escape_json(s: &str, out: &mut String) {
                     out.push_str(&format!("\\u{:04x}", cp));
                 } else {
                     let v = cp - 0x1_0000;
-                    out.push_str(&format!("\\u{:04x}\\u{:04x}", 0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF)));
+                    out.push_str(&format!(
+                        "\\u{:04x}\\u{:04x}",
+                        0xD800 + (v >> 10),
+                        0xDC00 + (v & 0x3FF)
+                    ));
                 }
             }
         }
@@ -359,7 +382,10 @@ impl<'a> P<'a> {
             b'f' => self.lit("false", Value::Bool(false)),
             b'n' => self.lit("null", Value::Null),
             _ if c == b'-' || c.is_ascii_digit() => self.number(),
-            _ => Err(format!("unexpected byte {:?} at offset {}", c as char, self.i)),
+            _ => Err(format!(
+                "unexpected byte {:?} at offset {}",
+                c as char, self.i
+            )),
         }
     }
 
@@ -378,7 +404,10 @@ impl<'a> P<'a> {
             self.i += 1;
         }
         while self.i < self.b.len()
-            && matches!(self.b[self.i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            && matches!(
+                self.b[self.i],
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+            )
         {
             self.i += 1;
         }
@@ -416,7 +445,9 @@ impl<'a> P<'a> {
                             let cp = self.hex4()?;
                             if (0xD800..0xDC00).contains(&cp) {
                                 // surrogate pair
-                                if self.b.get(self.i) == Some(&b'\\') && self.b.get(self.i + 1) == Some(&b'u') {
+                                if self.b.get(self.i) == Some(&b'\\')
+                                    && self.b.get(self.i + 1) == Some(&b'u')
+                                {
                                     self.i += 2;
                                     let lo = self.hex4()?;
                                     if (0xDC00..0xE000).contains(&lo) {
@@ -444,7 +475,9 @@ impl<'a> P<'a> {
                     if self.i > self.b.len() {
                         return Err("invalid utf-8".into());
                     }
-                    out.push_str(std::str::from_utf8(&self.b[start..self.i]).map_err(|e| e.to_string())?);
+                    out.push_str(
+                        std::str::from_utf8(&self.b[start..self.i]).map_err(|e| e.to_string())?,
+                    );
                 }
             }
         }
@@ -536,16 +569,34 @@ mod tests {
     fn canonical_matches_python_dumps() {
         // json.dumps({"b":1,"a":[1.5,true,null,"\u00e9","x\ny"],"c":{}}, sort_keys=True, separators=(",",":"))
         let v = Value::parse(r#"{"c":{}, "b":1, "a":[1.5,true,null,"é","x\ny"]}"#).unwrap();
-        assert_eq!(v.canonical(), r#"{"a":[1.5,true,null,"\u00e9","x\ny"],"b":1,"c":{}}"#);
+        assert_eq!(
+            v.canonical(),
+            r#"{"a":[1.5,true,null,"\u00e9","x\ny"],"b":1,"c":{}}"#
+        );
     }
 
     #[test]
     fn int_float_distinction_preserved() {
         let v = Value::parse(r#"{"i":1,"f":1.0,"e":1e2}"#).unwrap();
         assert_eq!(v.canonical(), r#"{"e":100.0,"f":1.0,"i":1}"#); // python-normalized
-        assert_eq!(Value::parse(r#"{"c":1.00000000000000000}"#).unwrap().canonical(), r#"{"c":1.0}"#);
-        assert_eq!(Value::parse(r#"{"b":10000000000000000.0}"#).unwrap().canonical(), r#"{"b":1e+16}"#);
-        assert_eq!(Value::parse(r#"{"n":10000000000000000}"#).unwrap().canonical(), r#"{"n":10000000000000000}"#); // int verbatim
+        assert_eq!(
+            Value::parse(r#"{"c":1.00000000000000000}"#)
+                .unwrap()
+                .canonical(),
+            r#"{"c":1.0}"#
+        );
+        assert_eq!(
+            Value::parse(r#"{"b":10000000000000000.0}"#)
+                .unwrap()
+                .canonical(),
+            r#"{"b":1e+16}"#
+        );
+        assert_eq!(
+            Value::parse(r#"{"n":10000000000000000}"#)
+                .unwrap()
+                .canonical(),
+            r#"{"n":10000000000000000}"#
+        ); // int verbatim
     }
 
     #[test]
@@ -601,7 +652,8 @@ mod tests {
     #[test]
     fn raw_token_roundtrip_byte_exact() {
         // Verifying an existing tape must re-hash the ORIGINAL bytes of numbers.
-        let src = r#"{"measurement":{"wall_s":1.33},"prev_hash":"000","seq":0,"ts":1798622148.956295}"#;
+        let src =
+            r#"{"measurement":{"wall_s":1.33},"prev_hash":"000","seq":0,"ts":1798622148.956295}"#;
         let v = Value::parse(src).unwrap();
         assert_eq!(v.canonical(), src); // already canonical: sorted, compact, raw tokens kept
     }

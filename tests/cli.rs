@@ -31,6 +31,11 @@ fn ingest_boxstate_roundtrip() {
             "--tape",
             tape.to_str().unwrap(),
             "--no-box",
+            // The cell address carries the box label, which comes from the
+            // machine running the test. Pin it so the assertion does not
+            // depend on the host's name.
+            "--cell",
+            "box.thor.state",
             "--command",
             "box-state json",
         ])
